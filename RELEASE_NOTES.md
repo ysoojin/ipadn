@@ -1,8 +1,8 @@
 ## iPadn 2.1.4
 
-Maintenance release: harden GitHub Release publishing, preserve existing release assets on retries, and require full-scope unit test validation before manual publishing. No app feature changes. Both IPA variants remain unsigned; sign before installing.
+Maintenance release: harden GitHub Release publishing, preserve existing release assets on retries, and streamline publishing by removing automated test execution. No app feature changes. Both IPA variants remain unsigned; sign before installing.
 
-维护更新：修复 GitHub Release 重复发布问题，保留已发布的安装包，并要求手动发布通过完整范围的单元测试。应用功能不变。
+维护更新：修复 GitHub Release 重复发布问题，保留已发布的安装包，并移除自动化测试执行步骤。应用功能不变。
 
 ## iPadn 2.1.3
 
