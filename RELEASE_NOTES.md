@@ -1,3 +1,9 @@
+## iPadn 2.1.4
+
+Maintenance release: harden GitHub Release publishing, preserve existing release assets on retries, and require full-scope unit test validation before manual publishing. No app feature changes. Both IPA variants remain unsigned; sign before installing.
+
+维护更新：修复 GitHub Release 重复发布问题，保留已发布的安装包，并要求手动发布通过完整范围的单元测试。应用功能不变。
+
 ## iPadn 2.1.3
 
 本次为修复与体验优化更新，解决关键词搜索时的并发闪退问题，隔离顶部提示动画重绘，并改进 iOS 27 本机配对引导与灵动岛交接体验。安装包未签名，请用自己的工具签名后安装。
