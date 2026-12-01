@@ -13,10 +13,80 @@ permissions:
 
 concurrency:
   group: ios-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      build: ${{ steps.sync.outputs.build }}
+      commit: ${{ steps.sync.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch latest upstream release on manual run
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch origin main
+          git checkout -B main origin/main
+          tag="$(gh api repos/mengangs/ipadn/releases/latest --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected upstream tag"; exit 1; }
+          version="${tag#v}"
+          git fetch --no-tags https://github.com/mengangs/ipadn.git "refs/tags/$tag"
+          upstream="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          git show "$upstream:iPadn-iOS/iPadn.xcodeproj/project.pbxproj" > "$RUNNER_TEMP/upstream-project"
+          python3 - "$version" "$RUNNER_TEMP/upstream-project" <<'PY'
+          import re, sys
+          from pathlib import Path
+          versions = set(re.findall(r'MARKETING_VERSION\s*=\s*([^;]+);', Path(sys.argv[2]).read_text()))
+          assert versions == {sys.argv[1]}, f'Upstream tag/version mismatch: {versions}'
+          PY
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+          if grep -Fxq "$tag" <<< "$releases"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "Already published $tag; no duplicate build." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          current="$(git rev-parse HEAD)"
+          if ! git merge-base --is-ancestor "$upstream" HEAD; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ! git merge --no-commit --no-ff "$upstream"; then
+              conflicts="$(git diff --name-only --diff-filter=U | grep -v '^\.github/workflows/' || true)"
+              if [[ -n "$conflicts" ]] || ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+                git merge --abort || true
+                echo "::error::Upstream merge conflict requires manual review"
+                exit 1
+              fi
+            fi
+            git restore --source="$current" --staged --worktree -- .github/workflows
+            git commit -m "Sync upstream $tag [skip ci]"
+          fi
+          python3 - "$version" <<'PY'
+          import re, sys
+          from pathlib import Path
+          versions = set(re.findall(r'MARKETING_VERSION\s*=\s*([^;]+);', Path('iPadn-iOS/iPadn.xcodeproj/project.pbxproj').read_text()))
+          assert versions == {sys.argv[1]}, f'Local source version differs from upstream: {versions}'
+          PY
+          git push origin HEAD:main
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
     # Xcode 27 builds with an iOS 27.1+ SDK, which iPhone Duo needs to show
     # iPadn full screen on its inner display.
     runs-on: xcode-27
@@ -29,6 +99,8 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Set up Go for the Mac PKG bridge
         uses: actions/setup-go@v6
@@ -84,7 +156,7 @@ jobs:
           Path('build/build-info.json').write_text(json.dumps({
               'version': info['CFBundleShortVersionString'],
               'build': info['CFBundleVersion'],
-              'commit': os.environ['GITHUB_SHA'],
+              'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
               'run': os.environ['GITHUB_RUN_ID'],
               'xcode': subprocess.check_output(['xcodebuild', '-version'], text=True).strip(),
               'minimum_ios': info['MinimumOSVersion'],
@@ -141,13 +213,15 @@ jobs:
     concurrency:
       group: ipadn-release-publish
       cancel-in-progress: false
-    needs: build
+    needs: [prepare, build]
     if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
       - uses: actions/download-artifact@v4
         with:
           name: iPadn-unsigned-ipa
@@ -155,7 +229,7 @@ jobs:
       - name: Verify and prepare release assets
         id: release
         env:
-          EXPECTED_COMMIT: ${{ github.sha }}
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
           RELEASE_REF: ${{ github.ref }}
         run: |
           python3 - <<'PY'
@@ -201,20 +275,21 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_ASSET: ${{ steps.release.outputs.asset }}
           RELEASE_LITE: ${{ steps.release.outputs.lite }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
           set -euo pipefail
           assets=("$RELEASE_ASSET" "$RELEASE_ASSET.sha256" "$RELEASE_LITE" "$RELEASE_LITE.sha256" release/build-info.json)
           # Resolve annotated and lightweight tags without trusting target_commitish.
           refs="$(git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")"
           tag_commit="$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$RELEASE_TAG" '$2 == ref {base=$1} $2 == ref "^{}" {peeled=$1} END {print (peeled ? peeled : base)}')"
-          if [[ -n "$tag_commit" && "$tag_commit" != "$GITHUB_SHA" ]]; then
+          if [[ -n "$tag_commit" && "$tag_commit" != "$SOURCE_COMMIT" ]]; then
             echo "::error::Release tag $RELEASE_TAG belongs to another commit. Increase the app version; existing releases are never overwritten."
             exit 1
           fi
           # A complete release for this exact commit is already published.
           # Preserve its original assets and checksums on retry.
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets > release/existing.json; then
-            [[ "$tag_commit" == "$GITHUB_SHA" ]] || { echo "::error::Existing release has no matching tag"; exit 1; }
+            [[ "$tag_commit" == "$SOURCE_COMMIT" ]] || { echo "::error::Existing release has no matching tag"; exit 1; }
             python3 - "${assets[@]}" <<'PY'
           import json, sys
           from pathlib import Path
@@ -227,7 +302,7 @@ jobs:
           PY
           else
             gh release create "$RELEASE_TAG" "${assets[@]}" \
-              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "iPadn $RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" --target "$SOURCE_COMMIT" --title "iPadn $RELEASE_TAG" \
               --notes-file release/notes.md --latest
           fi
       - name: Update the AltStore source
