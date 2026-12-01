@@ -152,6 +152,19 @@ struct AppleAccount: Codable, Identifiable {
     var passwordToken: String
     var storeFront: String
     var fullStoreFront: String
+
+    /// Authenticated store session: Apple sign-in issues both DSID and token.
+    /// Imported profile placeholders leave credentials empty until signed in here.
+    var hasValidSession: Bool {
+        !dsid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !passwordToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var needsReauthentication: Bool { !hasValidSession }
+
+    static func normalizedIdentifier(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
 }
 
 struct DownloadAsset: Codable {
@@ -198,6 +211,11 @@ struct OwnedApp: Codable, Identifiable {
     }
 }
 
+struct OwnedHistorySyncState: Codable, Equatable {
+    var completedFullSync: Bool
+    var lastSyncedYear: Int
+}
+
 enum DownloadStatus: String, Codable {
     case queued, running, pausing, paused, processing, completed, failed
     var title: String {
@@ -241,6 +259,15 @@ struct DownloadJob: Codable, Identifiable {
     // already associated with the authorized download.
     func completing(with inspected: StoreApp) -> StoreApp {
         var completed = inspected
+        // Narrow overwrite guard: only retain previous name when new name is pure ASCII fallback
+        // (e.g. "Kwai") while old name already contains non-ASCII localized characters (e.g. "快手").
+        let oldName = app.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newName = inspected.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !oldName.isEmpty,
+           oldName.contains(where: { !$0.isASCII }),
+           (newName.isEmpty || newName.allSatisfy(\.isASCII)) {
+            completed.name = oldName
+        }
         completed.iconURL = inspected.iconURL ?? app.iconURL ?? asset?.app.iconURL
         completed.storeMarketingVersion = inspected.storeMarketingVersion ?? app.storeMarketingVersion ?? asset?.app.storeMarketingVersion
         if completed.bundleVersion == nil {
@@ -351,6 +378,11 @@ struct DownloadJob: Codable, Identifiable {
         default: return "IPA"
         }
     }
+    /// True when the downloaded package can be installed on this iOS/iPadOS device.
+    /// Excludes macOS packages and Apple TV (tvOS) IPAs.
+    var canInstallOnCurrentDevice: Bool {
+        rawFormat == nil && platformLabel != "tvOS"
+    }
 }
 
 struct ToolSettings: Codable, Equatable {
@@ -367,6 +399,8 @@ struct ToolSettings: Codable, Equatable {
     var targetPrices = true
     /// Checks GitHub for new iPadn releases, with a notification.
     var appUpdateCheck = true
+    /// Storefronts shown in the search page region picker.
+    var searchRegions = StoreRegions.defaultSearchRegions
     /// Storefronts compared on the price page and tracked for followed apps.
     var priceRegions = StoreRegions.defaultComparison
     /// Currency prices are converted to for comparison.
@@ -377,6 +411,10 @@ struct ToolSettings: Codable, Equatable {
     var proMode = false
     /// The Discover section (top charts) on the search page.
     var showDiscover = true
+    /// Screenshot preview strip on the app detail page.
+    var showAppScreenshots = true
+    /// Reviews card and review loading on the app detail page.
+    var showAppReviews = true
     /// Face ID, Touch ID or the passcode before iPadn's content shows.
     var appLock = false
     /// Seconds away from iPadn before the lock asks again.
@@ -417,8 +455,8 @@ struct ToolSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case store, maxConcurrentDownloads, maxQueuedDownloads, searchLimit, notifications
         case useSignerCache, appearance, plistServer, versionSources, localInstallation, localInstallHost
-        case automaticInstallation, updateNotifications, proMode, watchNotifications, priceRegions, baseCurrency, appUpdateCheck, targetPrices
-        case appearanceSchema, compatibleDownloadMode, nativeInstallation, versionSourcesSchema, appLock, appLockDelay, showDiscover
+        case automaticInstallation, updateNotifications, proMode, watchNotifications, searchRegions, priceRegions, baseCurrency, appUpdateCheck, targetPrices
+        case appearanceSchema, compatibleDownloadMode, nativeInstallation, versionSourcesSchema, appLock, appLockDelay, showDiscover, showAppScreenshots, showAppReviews
         case wifiOnlyDownloads, autoInstall
         case downloadLiveActivity, showHistoryIcons, prioritizeDelistedSearchResults, directTranslation
     }
@@ -433,6 +471,8 @@ struct ToolSettings: Codable, Equatable {
         updateNotifications = try values.decodeIfPresent(Bool.self, forKey: .updateNotifications) ?? updateNotifications
         proMode = try values.decodeIfPresent(Bool.self, forKey: .proMode) ?? proMode
         showDiscover = try values.decodeIfPresent(Bool.self, forKey: .showDiscover) ?? showDiscover
+        showAppScreenshots = try values.decodeIfPresent(Bool.self, forKey: .showAppScreenshots) ?? showAppScreenshots
+        showAppReviews = try values.decodeIfPresent(Bool.self, forKey: .showAppReviews) ?? showAppReviews
         appLock = try values.decodeIfPresent(Bool.self, forKey: .appLock) ?? appLock
         appLockDelay = min(3600, max(0, try values.decodeIfPresent(Int.self, forKey: .appLockDelay) ?? appLockDelay))
         wifiOnlyDownloads = try values.decodeIfPresent(Bool.self, forKey: .wifiOnlyDownloads) ?? wifiOnlyDownloads
@@ -443,9 +483,22 @@ struct ToolSettings: Codable, Equatable {
         directTranslation = try values.decodeIfPresent(Bool.self, forKey: .directTranslation) ?? directTranslation
         watchNotifications = try values.decodeIfPresent(Bool.self, forKey: .watchNotifications) ?? watchNotifications
         targetPrices = try values.decodeIfPresent(Bool.self, forKey: .targetPrices) ?? targetPrices
-        let regions = (try values.decodeIfPresent([String].self, forKey: .priceRegions) ?? priceRegions).filter { StoreRegions.codes.contains($0) }
+        var seenSearchRegions = Set<String>()
+        let decodedSearchRegions = (try values.decodeIfPresent([String].self, forKey: .searchRegions) ?? searchRegions)
+            .map { $0.uppercased() }
+            .filter { StoreRegions.codes.contains($0) && seenSearchRegions.insert($0).inserted }
+        searchRegions = decodedSearchRegions.isEmpty ? searchRegions : decodedSearchRegions
+        var seenRegions = Set<String>()
+        let regions = (try values.decodeIfPresent([String].self, forKey: .priceRegions) ?? priceRegions)
+            .map { $0.uppercased() }
+            .filter { StoreRegions.codes.contains($0) && seenRegions.insert($0).inserted }
         priceRegions = regions.isEmpty ? priceRegions : regions
-        baseCurrency = try values.decodeIfPresent(String.self, forKey: .baseCurrency) ?? baseCurrency
+        let decodedCurrency = (try values.decodeIfPresent(String.self, forKey: .baseCurrency) ?? baseCurrency)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        if decodedCurrency.count == 3, decodedCurrency.allSatisfy({ $0.isASCII && $0.isLetter }) {
+            baseCurrency = decodedCurrency
+        }
         compatibleDownloadMode = try values.decodeIfPresent(Bool.self, forKey: .compatibleDownloadMode) ?? compatibleDownloadMode
         appUpdateCheck = try values.decodeIfPresent(Bool.self, forKey: .appUpdateCheck) ?? appUpdateCheck
         useSignerCache = try values.decodeIfPresent(Bool.self, forKey: .useSignerCache) ?? useSignerCache
@@ -460,7 +513,9 @@ struct ToolSettings: Codable, Equatable {
         localInstallHost = ManifestBuilder.migratedLocalHost(try values.decodeIfPresent(String.self, forKey: .localInstallHost) ?? localInstallHost)
         automaticInstallation = try values.decodeIfPresent(Bool.self, forKey: .automaticInstallation) ?? automaticInstallation
         nativeInstallation = try values.decodeIfPresent(Bool.self, forKey: .nativeInstallation) ?? nativeInstallation
-        versionSources = try values.decodeIfPresent([VersionSource].self, forKey: .versionSources) ?? versionSources
+        let decodedSources = try values.decodeIfPresent([VersionSource].self, forKey: .versionSources) ?? versionSources
+        var seenSourceIDs = Set<UUID>()
+        versionSources = decodedSources.filter { seenSourceIDs.insert($0.id).inserted }
         // Lists saved before iosdump was a default get it once; removing it later sticks.
         if (try values.decodeIfPresent(Int.self, forKey: .versionSourcesSchema) ?? 1) < 2,
            !versionSources.contains(where: { $0.url(for: "1")?.host == VersionSource.iosDump.url(for: "1")?.host }) {
@@ -533,6 +588,7 @@ enum LocalResources {
     static let jobsFilename = "download-jobs.json"
     static let versionsFilename = "versions.json"
     static let ownedFilename = "owned-apps.json"
+    static let ownedHistoryStateFilename = "owned-history-state.json"
 
     // Resolved and created once per launch: these are read from list rows
     // many times a second, so they must not touch the file system each time.
@@ -639,7 +695,7 @@ enum VersionOrder {
 }
 
 enum DownloadFilter: String, CaseIterable, Identifiable {
-    case all = "全部", active = "进行中", paused = "已暂停", completed = "已完成", failed = "失败"
+    case all = "全部", active = "进行中", paused = "已暂停", completed = "已完成", failed = "失败", testFlight = "TestFlight"
     var id: String { rawValue }
     /// Shown in menus and row headers; `rawValue` also tags the row identifiers.
     var title: String {
@@ -649,6 +705,7 @@ enum DownloadFilter: String, CaseIterable, Identifiable {
         case .paused: return AppText.text("已暂停")
         case .completed: return AppText.text("已完成")
         case .failed: return AppText.text("失败")
+        case .testFlight: return "TestFlight"
         }
     }
     var symbol: String {
@@ -658,6 +715,7 @@ enum DownloadFilter: String, CaseIterable, Identifiable {
         case .paused: return "pause.circle"
         case .completed: return "checkmark.circle"
         case .failed: return "exclamationmark.circle"
+        case .testFlight: return "airplane"
         }
     }
     func includes(_ status: DownloadStatus) -> Bool {
@@ -667,6 +725,19 @@ enum DownloadFilter: String, CaseIterable, Identifiable {
         case .paused: return status == .paused
         case .completed: return status == .completed
         case .failed: return status == .failed
+        case .testFlight: return false
+        }
+    }
+    var includesTestFlight: Bool {
+        self == .all || self == .completed || self == .testFlight
+    }
+    func includesActiveTestFlight(isBusy: Bool, isPaused: Bool = false, isFailed: Bool) -> Bool {
+        switch self {
+        case .all, .testFlight: return isBusy || isPaused || isFailed
+        case .active: return isBusy
+        case .paused: return isPaused
+        case .failed: return isFailed
+        case .completed: return false
         }
     }
 }

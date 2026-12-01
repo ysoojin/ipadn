@@ -36,6 +36,7 @@ struct AppIcon: View {
             guard let image = await IconCache.load(source, size: size), !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.2)) { loaded = (source, image) }
         }
+        .onDisappear { loaded = nil }
     }
     private var placeholder: some View {
         ZStack {
@@ -212,7 +213,7 @@ private struct StoreActionPhaseHost: View {
         case .failed:
             return .capsule(title: "重试", filled: false, enabled: true)
         case .completed:
-            if job.rawFormat == nil {
+            if job.canInstallOnCurrentDevice {
                 return .capsule(title: "安装", filled: filled, enabled: true)
             }
             return .capsule(title: "已完成", filled: false, enabled: true)
@@ -231,7 +232,7 @@ private struct StoreActionPhaseHost: View {
         case .pausing, .processing: return AppText.text("正在处理")
         case .paused: return AppText.text("继续")
         case .failed: return AppText.text("重试")
-        case .completed: return job.rawFormat == nil ? AppText.text("安装") : AppText.text("已完成")
+        case .completed: return job.canInstallOnCurrentDevice ? AppText.text("安装") : AppText.text("已完成")
         }
     }
 
@@ -271,6 +272,13 @@ struct SignerWebView: UIViewRepresentable {
 }
 
 struct RootView: View {
+    @ObservedObject private var packages = FairPlayPresentation.shared
+    #if canImport(TestFlightKit)
+    @ObservedObject private var tfBadge = TFTransferBadge.shared
+    #endif
+    @State private var completedPackageIDs: Set<UUID> = []
+    @State private var seededCompletedPackages = false
+    @State private var handledPackageProbe = false
     @EnvironmentObject private var store: ToolStore
     @EnvironmentObject private var tabs: TabState
     @EnvironmentObject private var signer: SAPSigner
@@ -279,52 +287,118 @@ struct RootView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var vectorTabBarUnavailable = false
-    private let destinations: [(title: LocalizedStringKey, symbol: String, kind: RevealAnimationKind)] = [
-        ("搜索", "magnifyingglass", .tabSearch),
-        ("下载", "arrow.down.circle.fill", .tabDownloads),
-        ("已购", "bag.fill", .tabPurchased),
-        ("账号", "person.crop.circle.fill", .tabAccount)
-    ]
+    private struct Destination {
+        let id: TabID
+        let title: LocalizedStringKey
+        let symbol: String
+        let kind: RevealAnimationKind
+    }
+
+    private let searchDestination = Destination(id: .search, title: "搜索", symbol: "magnifyingglass", kind: .tabSearch)
+    private let downloadsDestination = Destination(id: .downloads, title: "下载", symbol: "arrow.down.circle.fill", kind: .tabDownloads)
+    private let packagesDestination = Destination(id: .packages, title: "应用包", symbol: "shippingbox.fill", kind: .tabPackages)
+    private let purchasedDestination = Destination(id: .purchased, title: "已购", symbol: "bag.fill", kind: .tabPurchased)
+    private let accountsDestination = Destination(id: .accounts, title: "账号", symbol: "person.crop.circle.fill", kind: .tabAccount)
+
+    /// 应用包 sits between 下载 and 已购, and only exists while 专业模式 is on.
+    private var destinations: [Destination] {
+        var list: [Destination] = [searchDestination, downloadsDestination]
+        if store.settings.proMode {
+            list.append(packagesDestination)
+        }
+        list.append(contentsOf: [purchasedDestination, accountsDestination])
+        return list
+    }
+
+    private var tabOrder: [TabID] { destinations.map(\.id) }
+
+    private var downloadsBadge: Int {
+        let normal = downloads.jobs.filter { DownloadFilter.active.includes($0.status) }.count
+        #if canImport(TestFlightKit)
+        return normal + tfBadge.activeCount
+        #else
+        return normal
+        #endif
+    }
+
+    private var tabSelectionBinding: Binding<TabID> {
+        Binding(
+            get: { tabs.id },
+            set: { store.selectTab($0) }
+        )
+    }
+
+    private var sidebarSelectionBinding: Binding<TabID?> {
+        Binding<TabID?>(
+            get: { tabs.id },
+            set: { value in
+                guard let value else { return }
+                store.selectTab(value)
+            }
+        )
+    }
+
     var body: some View {
         Group {
             if sizeClass == .regular {
                 NavigationSplitView {
-                    List(selection: Binding<Int?>(get: { tabs.selection }, set: { if let value = $0 { tabs.selection = value } })) {
+                    List(selection: sidebarSelectionBinding) {
                         Section {
-                            ForEach(0..<destinations.count, id: \.self) { index in
-                                Label(destinations[index].title, systemImage: destinations[index].symbol).tag(index)
+                            ForEach(destinations, id: \.id) { item in
+                                Label(item.title, systemImage: item.symbol)
+                                    .badge(item.id == .downloads ? downloadsBadge : (item.id == .accounts && store.appUpdate != nil ? 1 : 0))
+                                    .tag(item.id)
                             }
                         }
 
                     }.navigationTitle("iPadn").navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 300)
                 } detail: {
-                    // Keep every section alive, like the iPhone tab bar does, so
-                    // switching sections keeps navigation, filters and scroll position.
-                    ZStack {
-                        ForEach(0..<destinations.count, id: \.self) { index in
-                            NavigationStack {
-                                page(index).frame(maxWidth: 900).frame(maxWidth: .infinity)
-                                    .background(Color(.systemGroupedBackground))
-                            }
-                            .opacity(tabs.selection == index ? 1 : 0)
-                            .allowsHitTesting(tabs.selection == index)
-                            .accessibilityHidden(tabs.selection != index)
+                    // Mount only the active section's NavigationStack inside NavigationSplitView's
+                    // detail column. Stacking sibling NavigationStacks in a ZStack causes SwiftUI
+                    // to coalesce their navigation bars and path bindings—leaking hidden-tab toolbar
+                    // buttons and blocking Account sub-page pushes when Pro Mode adds PackagesView.
+                    let activeTab: TabID = (tabs.id == .packages && !store.settings.proMode) ? .search : tabs.id
+                    Group {
+                        switch activeTab {
+                        case .search: pageStack(.search)
+                        case .downloads: pageStack(.downloads)
+                        case .packages: pageStack(.packages)
+                        case .purchased: pageStack(.purchased)
+                        case .accounts: pageStack(.accounts)
                         }
                     }
+                    .id(activeTab)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemGroupedBackground))
                 }
             } else {
-                TabView(selection: $tabs.selection) {
-                    NavigationStack { SearchView() }.tabItem { tabLabel(destinations[0]) }.tag(0)
-                    NavigationStack { DownloadsView() }.tabItem { tabLabel(destinations[1]) }
-                        .badge(downloads.jobs.filter { DownloadFilter.active.includes($0.status) }.count).tag(1)
-                    NavigationStack { PurchasedView() }.tabItem { tabLabel(destinations[2]) }.tag(2)
-                    NavigationStack { AccountsView() }.tabItem { tabLabel(destinations[3]) }.tag(3)
+                TabView(selection: tabSelectionBinding) {
+                    pageStack(.search)
+                        .tabItem { tabLabel(searchDestination) }
+                        .tag(TabID.search)
+                    pageStack(.downloads)
+                        .tabItem { tabLabel(downloadsDestination) }
+                        .badge(downloadsBadge)
+                        .tag(TabID.downloads)
+                    if store.settings.proMode {
+                        pageStack(.packages)
+                            .tabItem { tabLabel(packagesDestination) }
+                            .tag(TabID.packages)
+                    }
+                    pageStack(.purchased)
+                        .tabItem { tabLabel(purchasedDestination) }
+                        .tag(TabID.purchased)
+                    pageStack(.accounts)
+                        .tabItem { tabLabel(accountsDestination) }
+                        .badge(store.appUpdate != nil ? 1 : 0)
+                        .tag(TabID.accounts)
                 }
                 .toolbarBackground(.visible, for: .tabBar)
                 .toolbarBackground(.ultraThinMaterial, for: .tabBar)
                 .background {
                     TabReselectScroll(
                         selected: tabs.selection,
+                        selectedID: tabs.id,
                         reduceMotion: reduceMotion,
                         kinds: destinations.map(\.kind),
                         enableVectorIcons: !vectorTabBarUnavailable,
@@ -334,7 +408,107 @@ struct RootView: View {
             }
         }
         .preferredColorScheme(store.settings.appearance == "system" ? nil : store.settings.appearance == "dark" ? .dark : .light)
-        .compatibleSelectionFeedback(trigger: tabs.selection)
+        .compatibleSelectionFeedback(trigger: tabs.id)
+        .onAppear {
+            tabs.reconcile(with: tabOrder)
+            packages.adoptLegacyOutputIdentities()
+            if downloads.isLoaded {
+                completedPackageIDs = Set(downloads.jobs.filter { $0.status == .completed }.map(\.id))
+                seededCompletedPackages = true
+            }
+        }
+        .compatibleOnChange(of: downloads.isLoaded) { loaded in
+            guard loaded, !seededCompletedPackages else { return }
+            completedPackageIDs = Set(downloads.jobs.filter { $0.status == .completed }.map(\.id))
+            seededCompletedPackages = true
+        }
+        .task {
+            #if DEBUG
+            guard !handledPackageProbe, CommandLine.arguments.contains("--fp-ux") else { return }
+            handledPackageProbe = true
+            // The stack and its destination registration now exist. No timer
+            // and no synthetic task/record are used by this test-only route.
+            if let value = CommandLine.arguments.first(where: { $0.hasPrefix("--ux-record=") }),
+               let id = UUID(uuidString: String(value.dropFirst("--ux-record=".count))) {
+                packages.navigate(.record(id))
+            } else if let value = CommandLine.arguments.first(where: { $0.hasPrefix("--ux-source=") }) {
+                let name = String(value.dropFirst("--ux-source=".count))
+                if !name.contains("/"), !name.contains("\\") {
+                    packages.navigate(.file(FairPlayEnvironment.documentsDirectory.appendingPathComponent(name)))
+                }
+            }
+            #endif
+        }
+        .compatibleOnChange(of: packages.navigationRevision) { _ in
+            guard store.settings.proMode else { packages.clearPath(); return }
+            tabs.select(.packages, in: tabOrder)
+        }
+        .onReceive(packages.service.$phase.removeDuplicates()) { phase in
+            guard phase != .running && phase != .idle else { return }
+            // Published emits before the service completes its synchronous
+            // record update. The next actor turn observes the committed state.
+            Task { @MainActor in packages.captureOutputIdentity() }
+        }
+        .compatibleOnChange(of: downloads.jobs.filter { $0.status == .completed }.map(\.id)) { ids in
+            let current = Set(ids)
+            guard downloads.isLoaded else { return }
+            if !seededCompletedPackages {
+                completedPackageIDs = current
+                seededCompletedPackages = true
+                return
+            }
+            let added = current.subtracting(completedPackageIDs)
+            completedPackageIDs = current
+            guard store.settings.proMode, packages.service.autoDecryptOnComplete else { return }
+            for job in downloads.jobs where added.contains(job.id) && job.rawFormat == nil && (job.asset != nil || job.sourceURL != nil) {
+                if let url = downloads.fileURL(job), packages.attempts(url: url, jobID: job.id).isEmpty {
+                    packages.requestStart(url: url, job: job, automatic: true)
+                }
+            }
+        }
+        .actionConfirmation(
+            isPresented: Binding(get: { packages.replacement != nil }, set: { if !$0 { packages.replacement = nil } }),
+            title: "替换已有解密产物？",
+            message: "重新解密可能替换以下文件。请先保存需要保留的产物；原始 IPA 不受影响。",
+            detail: packages.replacement?.collisions.map(\.lastPathComponent).joined(separator: "\n"),
+            confirmTitle: "替换并重新解密"
+        ) {
+            if let request = packages.replacement { packages.confirmReplacement(request) }
+        }
+        .alert("已有任务正在运行", isPresented: $packages.busy) {
+            Button("查看当前任务") { if let id = packages.service.activeRecordID { packages.navigate(.record(id)) } }
+            Button("稍后再试", role: .cancel) {}
+        } message: { Text("同一时间只能处理一份 IPA。当前操作没有加入队列。") }
+        .compatibleOnChange(of: packages.message) { message in
+            if let message { store.infoMessage = message; packages.message = nil }
+        }
+        .compatibleOnChange(of: store.settings.proMode) { _ in
+            // 专业模式 toggled: keep the current page identity without animating
+            // UITabBarController child insertion, and fall back to 下载 when 应用包 disappears.
+            tabs.reconcile(with: tabOrder)
+            if !store.settings.proMode {
+                packages.replacement = nil
+                packages.clearPath()
+                store.accountNav.removeRoutes { $0 == .credentials }
+            }
+        }
+        .alert("确认通过外部链接下载？", isPresented: Binding(
+            get: { store.externalDownloadPrompt != nil },
+            set: { if !$0 { store.externalDownloadPrompt = nil } }
+        )) {
+            Button("加入下载") {
+                if let prompt = store.externalDownloadPrompt {
+                    store.confirmExternalDownload(prompt)
+                }
+            }
+            Button("取消", role: .cancel) {
+                store.externalDownloadPrompt = nil
+            }
+        } message: {
+            if let prompt = store.externalDownloadPrompt {
+                Text("来源：\(prompt.url.host ?? "")\n\(prompt.displayURL)\n\n外部直链下载完成后不会自动安装，可在「下载」页手动检查或安装。")
+            }
+        }
         .sheet(item: $store.verificationRequest) { request in
             ExistingAccountVerificationView(accountID: request.accountID) {
                 // Runs after the sheet has closed, so a retry can present again.
@@ -371,44 +545,238 @@ struct RootView: View {
         // Isolating the overlay view keeps notice spring animations from
         // re-evaluating RootView's entire TabView / split hierarchy.
         .overlay(alignment: .top) {
-            RootNoticeOverlay(store: store)
+            RootNoticeOverlay(notices: store.notices, onUndo: { store.undoLastAction() })
         }
-        .alert("操作未完成", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
-            Button("知道了", role: .cancel) { store.errorMessage = nil }
+        .alert("操作未完成", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.clearError() } })) {
+            if let action = store.errorAction {
+                Button(action.title) {
+                    let perform = action.perform
+                    store.clearError()
+                    perform()
+                }
+            }
+            Button("知道了", role: .cancel) { store.clearError() }
         } message: { Text(store.errorMessage ?? "") }
-        .dismissRevealsWhenTabChanges(tabs.selection)
+        .dismissRevealsWhenTabChanges(tabs.id)
         .transaction { transaction in
             if reduceMotion { transaction.animation = nil; transaction.disablesAnimations = true }
         }
     }
-    @ViewBuilder private func tabLabel(_ item: (title: LocalizedStringKey, symbol: String, kind: RevealAnimationKind)) -> some View {
+    @ViewBuilder private func pageStack(_ id: TabID) -> some View {
+        switch id {
+        case .packages:
+            NavigationStack(path: $packages.path) {
+                PackagesView().navigationDestination(for: PackageRoute.self) { route in
+                    Group {
+                        switch route {
+                        case .source(let id): PackageSourceDetailView(jobID: id)
+                        case .record(let id): DecryptDetailView(recordID: id)
+                        case .file(let url): PackageSourceDetailView(file: url)
+                        case .unlinked(let url): UnlinkedPackageView(url: url)
+                        case .history: DecryptHistoryView()
+                        case .options: DecryptOptionsView()
+                        case .help: DecryptHelpView()
+                        case .log(let id): DecryptLogView(recordID: id)
+                        }
+                    }
+                    .onAppear { packages.notePresented(route) }
+                }
+            }
+        case .accounts:
+            AccountsTabStack(nav: store.accountNav)
+        default:
+            NavigationStack { page(id) }
+        }
+    }
+    @ViewBuilder private func tabLabel(_ item: Destination) -> some View {
         if !vectorTabBarUnavailable, RevealAnimationLibrary.syncLoad(item.kind) != nil {
             Label { Text(item.title) } icon: { Image(uiImage: TabVectorIconView.placeholderImage) }
         } else {
             Label(item.title, systemImage: item.symbol)
         }
     }
-    @ViewBuilder private func page(_ index: Int) -> some View {
-        switch index {
-        case 1: DownloadsView()
-        case 2: PurchasedView()
-        case 3: AccountsView()
-        default: SearchView()
+    @ViewBuilder private func page(_ id: TabID) -> some View {
+        switch id {
+        case .search: SearchView()
+        case .downloads: DownloadsView()
+        case .packages: PackagesView()
+        case .purchased: PurchasedView()
+        case .accounts: AccountsView()
         }
     }
 }
 
+private struct AccountsTabStack: View {
+    @ObservedObject var nav: AccountNavigation
+    var body: some View {
+        NavigationStack(path: $nav.path) {
+            AccountsView()
+                .accountNavigationDestinations()
+        }
+    }
+}
+
+private struct AccountNavigationDestinationsModifier: ViewModifier {
+    @EnvironmentObject private var store: ToolStore
+    func body(content: Content) -> some View {
+        content.navigationDestination(for: AccountRoute.self) { route in
+            Group {
+                switch route {
+                case .login:
+                    LoginView()
+                case .reauthenticate(let id):
+                    LoginView(initialAccountID: id)
+                case .installedApps:
+                    InstalledAppsView()
+                case .wifiTransfer:
+                    WiFiTransferView()
+                case .testFlight:
+                    TestFlightRouteDestination()
+                case .settings(let page):
+                    SettingsView(page: page)
+                case .searchRegions:
+                    SearchRegionsView()
+                case .installation:
+                    InstallationSettingsView()
+                case .credentials:
+                    ProModeCredentialsDestination()
+                case .storage:
+                    StorageView()
+                case .versionSource(let id):
+                    VersionSourceRouteDestination(sourceID: id)
+                case .appUpdate:
+                    AppUpdateRouteDestination()
+                case .support:
+                    SupportView()
+                }
+            }
+            .onAppear { store.accountNav.notePresented(route) }
+        }
+    }
+}
+
+/// TestFlight entry point.
+///
+/// The page lives in the `TestFlightKit` package target, which only links in the
+/// device (xtool) build; every other build gets an explicit "unavailable" page
+/// instead of a compile error, so Xcode and CI stay green.
+private struct TestFlightRouteDestination: View {
+    var body: some View {
+        #if canImport(TestFlightKit)
+        TestFlightHomeView()
+        #else
+        List {
+            Section {
+                EmptyState(
+                    title: "TestFlight 不可用",
+                    message: "当前构建未包含 TestFlight 模块。",
+                    symbol: "airplane"
+                )
+            }
+        }
+        .toolPage()
+        .navigationTitle("TestFlight")
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+}
+
+private struct ProModeCredentialsDestination: View {
+    @EnvironmentObject private var store: ToolStore
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        CredentialsView()
+            .onAppear { if !store.settings.proMode { dismiss() } }
+            .compatibleOnChange(of: store.settings.proMode) { enabled in
+                if !enabled { dismiss() }
+            }
+    }
+}
+
+private struct VersionSourceRouteDestination: View {
+    let sourceID: UUID
+    @EnvironmentObject private var store: ToolStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var fallback = VersionSource(name: "", urlTemplate: "", containerKey: "", reverse: false)
+
+    private var sourceBinding: Binding<VersionSource> {
+        Binding(
+            get: {
+                store.settings.versionSources.first(where: { $0.id == sourceID }) ?? fallback
+            },
+            set: { updated in
+                fallback = updated
+                guard let index = store.settings.versionSources.firstIndex(where: { $0.id == sourceID }) else { return }
+                store.settings.versionSources[index] = updated
+            }
+        )
+    }
+
+    var body: some View {
+        VersionSourceEditor(source: sourceBinding)
+            .onAppear {
+                if let current = store.settings.versionSources.first(where: { $0.id == sourceID }) {
+                    fallback = current
+                } else {
+                    dismiss()
+                }
+            }
+            .compatibleOnChange(of: store.settings.versionSources.map(\.id)) { ids in
+                if !ids.contains(sourceID) { dismiss() }
+            }
+    }
+}
+
+private struct AppUpdateRouteDestination: View {
+    @EnvironmentObject private var store: ToolStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var cachedRelease: AppRelease?
+
+    var body: some View {
+        Group {
+            if let release = store.appUpdate ?? cachedRelease {
+                AppUpdateView(release: release)
+            } else {
+                Color.clear
+            }
+        }
+        .onAppear {
+            if let current = store.appUpdate {
+                cachedRelease = current
+            } else if cachedRelease == nil {
+                dismiss()
+            }
+        }
+        .compatibleOnChange(of: store.appUpdate == nil) { isNil in
+            if !isNil, let current = store.appUpdate {
+                cachedRelease = current
+            } else if isNil {
+                dismiss()
+            }
+        }
+    }
+}
+
+extension View {
+    func accountNavigationDestinations() -> some View {
+        modifier(AccountNavigationDestinationsModifier())
+    }
+}
+
 private struct RootNoticeOverlay: View {
-    @ObservedObject var store: ToolStore
+    @ObservedObject var notices: NoticeCenter
+    let onUndo: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
+        let message = notices.undoNotice?.message ?? notices.infoMessage
+        let isUndo = notices.undoNotice != nil
         ZStack(alignment: .top) {
-            if let message = store.undoNotice?.message ?? store.infoMessage {
+            if let message {
                 Group {
-                    if let notice = store.undoNotice {
+                    if let notice = notices.undoNotice {
                         HStack(spacing: 8) {
                             UndoCountdown(start: notice.created, duration: UndoNotice.duration)
                             Text(message).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
@@ -416,7 +784,7 @@ private struct RootNoticeOverlay: View {
                                 .compatibleNumericTransition()
                             Button("撤销") {
                                 UX.tapLight()
-                                withAnimation(UX.motion(reduceMotion)) { store.undoLastAction() }
+                                withAnimation(UX.motion(reduceMotion)) { onUndo() }
                             }
                             .font(.subheadline.weight(.semibold)).frame(minWidth: 44, minHeight: 44)
                             .compatibleInteractionShape(Rectangle())
@@ -424,52 +792,66 @@ private struct RootNoticeOverlay: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
-                        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.88), value: notice.revision)
+                        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.90), value: notice.revision)
                     } else {
                         // Match 1.8.0: the whole compact notice dismisses on tap.
-                        Button { store.infoMessage = nil } label: {
+                        Button { notices.infoMessage = nil } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                                 Text(message).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
                                     .fixedSize(horizontal: false, vertical: true)
-                            }.padding(.horizontal, 18).padding(.vertical, 11).frame(minHeight: 44)
+                                    .contentTransition(.opacity)
+                            }
+                            .padding(.horizontal, 18).padding(.vertical, 11).frame(minHeight: 44)
                         }
                         .compatibleInteractionShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                         .accessibilityLabel(message).accessibilityHint("点按关闭提示")
                         .accessibilityIdentifier("notice.banner")
                     }
                 }
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+                // Solid elevated capsule with an analytic rounded-rect shadow avoids both
+                // `.regularMaterial` SDFLayer backdrop recomputation and offscreen shadow passes,
+                // keeping rapid toast transitions locked at 120Hz.
+                .background {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .fill(Color(.secondarySystemGroupedBackground).opacity(0.97))
+                        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                }
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
                 .buttonStyle(.plain)
                 .frame(maxWidth: 320)
                 .padding(.horizontal, 24)
                 // The top of the root tab container includes the navigation bar.
                 // On compact-height devices show the banner nearer the top.
                 .padding(.top, sizeClass == .regular ? 16 : verticalSizeClass == .compact ? 8 : 52)
-                .id(store.undoNotice != nil ? "undo" : "info")
+                .id(isUndo ? "undo" : "info")
                 .transition(reduceMotion
-                    ? .opacity
-                    : .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .top)))
+                            ? .opacity
+                            : .offset(y: -14).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .top)))
                 .zIndex(1)
             }
         }
-        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.88), value: store.infoMessage)
-        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.88), value: store.undoNotice?.id)
-        .task(id: store.undoNotice.map { "\($0.id.uuidString)-\($0.revision)" }) {
-            guard let notice = store.undoNotice else { return }
-            UIAccessibility.post(notification: .announcement, argument: AppText.text("\(notice.message)，可以撤销"))
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.92), value: notices.infoMessage)
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.92), value: notices.undoNotice?.id)
+        .task(id: notices.undoNotice.map { "\($0.id.uuidString)-\($0.revision)" }) {
+            guard let notice = notices.undoNotice else { return }
+            if UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning {
+                UIAccessibility.post(notification: .announcement, argument: AppText.text("\(notice.message)，可以撤销"))
+            }
             let remaining = notice.created.addingTimeInterval(UndoNotice.duration).timeIntervalSinceNow
             if remaining > 0 {
                 do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
             }
-            if store.undoNotice?.id == notice.id && store.undoNotice?.revision == notice.revision {
-                store.undoNotice = nil
+            if notices.undoNotice?.id == notice.id && notices.undoNotice?.revision == notice.revision {
+                notices.undoNotice = nil
             }
         }
-        .task(id: store.infoMessage) {
-            guard let message = store.infoMessage else { return }
-            UIAccessibility.post(notification: .announcement, argument: message)
+        .task(id: notices.infoMessage) {
+            guard let message = notices.infoMessage else { return }
+            if UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning {
+                UIAccessibility.post(notification: .announcement, argument: message)
+            }
             #if DEBUG
             // Deterministic geometry checks without changing real notice timing.
             if LocalResources.isPreview && ProcessInfo.processInfo.arguments.contains("--notice-preview") { return }
@@ -477,7 +859,7 @@ private struct RootNoticeOverlay: View {
             // Longer notices (setup steps, other languages) stay up longer.
             let seconds = min(8, max(3.5, Double(message.count) / 14))
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
-            if store.infoMessage == message { store.infoMessage = nil }
+            if notices.infoMessage == message { notices.infoMessage = nil }
         }
     }
 }
@@ -593,6 +975,7 @@ struct TabReselectScroll: UIViewRepresentable {
     }
 
     let selected: Int
+    let selectedID: TabID
     let reduceMotion: Bool
     let kinds: [RevealAnimationKind]
     let enableVectorIcons: Bool
@@ -606,10 +989,13 @@ struct TabReselectScroll: UIViewRepresentable {
         private weak var watched: UITabBar?
         private var tap: UITapGestureRecognizer?
         private var selectedAtTouch: Int?
-        private var lastSelected: Int?
+        private var lastSelectedID: TabID?
         private var installTask: Task<Void, Never>?
         private var followUpTask: Task<Void, Never>?
         private var fallbackNotified = false
+        private var isAttached = false
+        private var lastAppliedKinds: [RevealAnimationKind] = []
+        private var lastAppliedEnableVector: Bool?
         var reduceMotion = false
         var kinds: [RevealAnimationKind] = []
         var enableVectorIcons = true
@@ -645,6 +1031,7 @@ struct TabReselectScroll: UIViewRepresentable {
                 try? await Task.sleep(for: .milliseconds(50))
                 guard !Task.isCancelled, let self, self.enableVectorIcons, let bar = self.watched else { return }
                 if TabReselectScroll.attachVectorIcons(in: bar, kinds: self.kinds) == .unsupportedHierarchy {
+                    self.isAttached = false
                     self.install()
                 }
             }
@@ -652,7 +1039,10 @@ struct TabReselectScroll: UIViewRepresentable {
 
         @discardableResult
         private func attachCurrent() -> VectorAttachmentResult {
-            guard let window = anchor?.window, let bar = Self.tabBar(in: window) else { return .deferred }
+            guard let window = anchor?.window, let bar = Self.tabBar(in: window) else {
+                isAttached = false
+                return .deferred
+            }
             if bar !== watched {
                 detachTapOnly()
                 let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
@@ -664,24 +1054,42 @@ struct TabReselectScroll: UIViewRepresentable {
             }
             guard enableVectorIcons else {
                 TabReselectScroll.removeVectorIcons(in: bar)
+                isAttached = true
+                lastAppliedKinds = kinds
+                lastAppliedEnableVector = false
                 return .attached
             }
-            return TabReselectScroll.attachVectorIcons(in: bar, kinds: kinds)
+            let result = TabReselectScroll.attachVectorIcons(in: bar, kinds: kinds)
+            if result == .attached {
+                isAttached = true
+                lastAppliedKinds = kinds
+                lastAppliedEnableVector = true
+            } else {
+                isAttached = false
+            }
+            return result
         }
 
-        func updateSelection(_ selected: Int, reduceMotion: Bool, kinds: [RevealAnimationKind],
+        func updateSelection(_ selected: Int, selectedID: TabID, reduceMotion: Bool, kinds: [RevealAnimationKind],
                              enableVectorIcons: Bool, onVectorFallback: @escaping () -> Void) {
             self.reduceMotion = reduceMotion
+            self.onVectorFallback = onVectorFallback
+            let needsAttach = !isAttached
+                || watched == nil
+                || watched?.window == nil
+                || lastAppliedKinds != kinds
+                || lastAppliedEnableVector != enableVectorIcons
             self.kinds = kinds
             self.enableVectorIcons = enableVectorIcons
-            self.onVectorFallback = onVectorFallback
-            install()
-            guard let previous = lastSelected else {
-                lastSelected = selected
+            if needsAttach {
+                install()
+            }
+            guard let previousID = lastSelectedID else {
+                lastSelectedID = selectedID
                 return
             }
-            guard previous != selected else { return }
-            lastSelected = selected
+            guard previousID != selectedID else { return }
+            lastSelectedID = selectedID
             guard !reduceMotion, enableVectorIcons, let bar = watched else { return }
             DispatchQueue.main.async { [weak self, weak bar, kinds] in
                 guard let self, let bar, self.enableVectorIcons else { return }
@@ -689,6 +1097,7 @@ struct TabReselectScroll: UIViewRepresentable {
                 if result == .attached {
                     Self.playTabIcon(at: selected, in: bar, kinds: kinds)
                 } else if result == .unsupportedHierarchy {
+                    self.isAttached = false
                     self.install()
                 }
             }
@@ -710,7 +1119,7 @@ struct TabReselectScroll: UIViewRepresentable {
 
         private func detachTapOnly() {
             if let tap { watched?.removeGestureRecognizer(tap) }
-            tap = nil; watched = nil; selectedAtTouch = nil
+            tap = nil; watched = nil; selectedAtTouch = nil; isAttached = false
         }
 
         func detach() {
@@ -1004,7 +1413,7 @@ struct TabReselectScroll: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: Anchor, context: Context) {
-        context.coordinator.updateSelection(selected, reduceMotion: reduceMotion, kinds: kinds,
+        context.coordinator.updateSelection(selected, selectedID: selectedID, reduceMotion: reduceMotion, kinds: kinds,
                                             enableVectorIcons: enableVectorIcons, onVectorFallback: onVectorFallback)
     }
     static func dismantleUIView(_ view: Anchor, coordinator: Coordinator) {
@@ -1017,27 +1426,41 @@ struct TabReselectScroll: UIViewRepresentable {
 /// root still times the notice out and announces it; this only shows it.
 private struct SheetNotice: ViewModifier {
     @EnvironmentObject private var store: ToolStore
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func body(content: Content) -> some View {
         content.overlay(alignment: .top) {
-            if let message = store.infoMessage {
-                Button { store.infoMessage = nil } label: {
+            SheetNoticeOverlay(notices: store.notices)
+        }
+    }
+}
+
+private struct SheetNoticeOverlay: View {
+    @ObservedObject var notices: NoticeCenter
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        ZStack(alignment: .top) {
+            if let message = notices.infoMessage {
+                Button { notices.infoMessage = nil } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                         Text(message).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
-                    }.padding(.horizontal, 18).padding(.vertical, 11).frame(minHeight: 44)
+                            .contentTransition(.opacity)
+                    }
+                    .padding(.horizontal, 18).padding(.vertical, 11).frame(minHeight: 44)
                 }
                 .buttonStyle(.plain)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+                .background(Color(.secondarySystemGroupedBackground).opacity(0.97),
+                            in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
                 .frame(maxWidth: 320)
                 .padding(.horizontal, 24).padding(.top, 8)
                 .accessibilityLabel(message).accessibilityHint("点按关闭提示")
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: store.infoMessage)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: notices.infoMessage)
     }
 }
 

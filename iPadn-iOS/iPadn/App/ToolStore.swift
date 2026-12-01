@@ -1,7 +1,11 @@
 import Foundation
 import Combine
+import SwiftUI
 import UIKit
 import UserNotifications
+#if canImport(TestFlightKit)
+import TestFlightKit
+#endif
 
 struct SearchHistoryItem: Codable, Identifiable {
     var id: String { term }
@@ -10,10 +14,11 @@ struct SearchHistoryItem: Codable, Identifiable {
     var lastUsed: Date
 }
 
-/// Settings and followed apps in one file, to carry over to another install.
-/// Never holds accounts, tokens, the device identifier or packages.
+/// Settings, followed apps, and full portable Apple account sessions (including cookies,
+/// tokens, passwords, device GUID, and StoreProof records) in one file,
+/// to carry over before changing signing certificates or switching devices.
 struct AppBackup: Codable {
-    static let currentFormat = 1
+    static let currentFormat = 3
     var format = AppBackup.currentFormat
     var app = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     var created = Date()
@@ -22,16 +27,65 @@ struct AppBackup: Codable {
     var watch: [String: WatchRecord]
     var keptVersions: [String: String]
     var searchHistory: [SearchHistoryItem]
+    /// v2 legacy non-sensitive profiles (decoded for backwards compatibility).
+    var accountProfiles: [AccountProfileEntry]? = nil
+    /// v3 full portable Apple account entries including cookies, tokens, DSIDs, and passwords.
+    var accountSessions: [AccountSessionEntry]? = nil
+    var preferredActiveAccountID: String? = nil
+    var deviceGUID: String? = nil
+    var storeProofRecords: [String: StoreProofRecord]? = nil
+
+    var effectiveAccountEntries: [AccountSessionEntry] {
+        if let sessions = accountSessions, !sessions.isEmpty {
+            return sessions
+        }
+        if let profiles = accountProfiles, !profiles.isEmpty {
+            return profiles.map(AccountSessionEntry.init(from:))
+        }
+        return []
+    }
+
+    var includesSensitiveCredentials: Bool {
+        effectiveAccountEntries.contains(where: \.hasAnyCredential)
+            || deviceGUID != nil
+            || !(storeProofRecords?.isEmpty ?? true)
+    }
 
     static func decode(_ data: Data) throws -> AppBackup {
+        guard data.count <= AccountProfileBackup.maxImportBytes else {
+            throw ToolError.message(AppText.text("备份文件过大，请确认它是有效的 iPadn 备份文件。"))
+        }
+        if EncryptedBackupEnvelope.isEncryptedEnvelope(data) {
+            throw AccountBackupError.encryptedPasswordRequired
+        }
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let kind = object["kind"] as? String, ["encrypted", "vault", "secrets"].contains(kind.lowercased()) {
+                throw AccountBackupError.encryptedUnsupported
+            }
+            if object["sealedBox"] != nil || object["cipher"] != nil {
+                throw AccountBackupError.encryptedUnsupported
+            }
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let backup = try? decoder.decode(AppBackup.self, from: data), backup.format >= 1 else {
+        guard var backup = try? decoder.decode(AppBackup.self, from: data), backup.format >= 1 else {
             throw ToolError.message(AppText.text("这不是有效的 iPadn 备份文件。"))
         }
         guard backup.format <= currentFormat else {
             throw ToolError.message(AppText.text("这个备份来自更新版本的 iPadn，请先更新 iPadn。"))
         }
+        if let rawSessions = backup.accountSessions {
+            let cleanSessions = try AccountBackupService.deduplicatedSessions(from: rawSessions)
+            backup.accountSessions = cleanSessions.isEmpty ? nil : cleanSessions
+        }
+        if let rawProfiles = backup.accountProfiles {
+            let clean = try AccountBackupService.deduplicatedEntries(from: rawProfiles)
+            backup.accountProfiles = clean.isEmpty ? nil : clean
+        }
+        let trimmedActive = backup.preferredActiveAccountID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        backup.preferredActiveAccountID = trimmedActive?.isEmpty == true ? nil : trimmedActive
+        backup.deviceGUID = AccountBackupService.normalizedDeviceGUID(backup.deviceGUID)
+        backup.storeProofRecords = AccountBackupService.sanitizedStoreProofRecords(backup.storeProofRecords)
         return backup
     }
     func encoded() throws -> Data {
@@ -48,6 +102,36 @@ struct AppBackup: Codable {
     }
 }
 
+struct UnifiedBackupPreview: Equatable {
+    enum Source: Equatable {
+        case unified
+        case legacyAccountsOnly
+    }
+
+    let data: Data
+    let source: Source
+    let created: Date
+    let favoritesCount: Int
+    let accountEntries: [AccountSessionEntry]
+    let newAccountEntries: [AccountSessionEntry]
+    let existingAccountEntries: [AccountSessionEntry]
+    let deviceGUID: String?
+    let hasStoreProofs: Bool
+    let wasEncrypted: Bool
+
+    var includesSettingsAndFollowed: Bool { source == .unified }
+    var duplicateAccountCount: Int { existingAccountEntries.count }
+    var includesSensitiveCredentials: Bool {
+        accountEntries.contains(where: \.hasAnyCredential) || deviceGUID != nil || hasStoreProofs
+    }
+    var credentialReadyCount: Int { accountEntries.filter(\.hasValidSession).count }
+}
+
+enum BackupInspectResult: Equatable {
+    case ready(UnifiedBackupPreview)
+    case needsPassword(Data)
+}
+
 struct UndoNotice: Identifiable {
     /// How long the undo stays offered.
     static let duration: TimeInterval = 5
@@ -58,9 +142,115 @@ struct UndoNotice: Identifiable {
     let restore: (UndoNotice) -> Void
 }
 
+/// Stable identity of a bottom-bar page. `TabView` and `NavigationSplitView`
+/// bind directly to `TabID`, while `selection` stays derived from the active
+/// `tabOrder` for vector-icon indexing and legacy integer callers.
+enum TabID: String, CaseIterable, Hashable, Sendable {
+    case search, downloads, packages, purchased, accounts
+}
+
+enum AccountRoute: Hashable, Codable {
+    case login
+    case reauthenticate(String)
+    case installedApps
+    case wifiTransfer
+    case testFlight
+    case settings(SettingsView.Page)
+    case searchRegions
+    case installation
+    case credentials
+    case storage
+    case versionSource(UUID)
+    case appUpdate
+    case support
+}
+
+struct ExternalDownloadPrompt: Identifiable, Equatable {
+    let id = UUID()
+    let url: URL
+    var displayURL: String {
+        let raw = url.absoluteString
+        return raw.count > 160 ? String(raw.prefix(157)) + "…" : raw
+    }
+}
+
+@MainActor
+final class AccountNavigation: ObservableObject {
+    @Published var path = NavigationPath() {
+        didSet {
+            if path.isEmpty {
+                routes.removeAll()
+            } else if path.count < routes.count {
+                routes = Array(routes.prefix(path.count))
+            }
+        }
+    }
+    private(set) var routes: [AccountRoute] = []
+
+    func push(_ route: AccountRoute) {
+        routes.append(route)
+        path.append(route)
+    }
+
+    func setRoutes(_ newRoutes: [AccountRoute]) {
+        var next = NavigationPath()
+        for route in newRoutes { next.append(route) }
+        routes = newRoutes
+        path = next
+    }
+
+    func reset() {
+        routes.removeAll()
+        if !path.isEmpty { path = NavigationPath() }
+    }
+
+    func notePresented(_ route: AccountRoute) {
+        guard path.count > 0 else { return }
+        if routes.count == path.count {
+            routes[routes.count - 1] = route
+        } else if routes.count < path.count {
+            routes.append(route)
+        }
+    }
+
+    func removeRoutes(where predicate: (AccountRoute) -> Bool) {
+        guard routes.contains(where: predicate) else { return }
+        let kept = routes.filter { !predicate($0) }
+        setRoutes(kept)
+    }
+}
+
 @MainActor
 final class TabState: ObservableObject {
-    @Published var selection = 0
+    @Published private(set) var selection = 0
+    @Published private(set) var id: TabID = .search
+
+    /// User or code selected a tab: resolve against the live tab order so `id`
+    /// and `selection` update atomically without index-shift races.
+    func select(_ target: TabID, in order: [TabID]) {
+        let fallback: TabID = order.contains(.downloads) ? .downloads : (order.first ?? .search)
+        let resolved = order.contains(target) ? target : fallback
+        if id != resolved { id = resolved }
+        let nextIndex = order.firstIndex(of: resolved) ?? 0
+        if selection != nextIndex { selection = nextIndex }
+    }
+
+    /// Legacy integer setter: maps a valid index in `order` to its `TabID`.
+    func selectIndex(_ index: Int, in order: [TabID]) {
+        guard order.indices.contains(index) else { return }
+        select(order[index], in: order)
+    }
+
+    /// The array changed (专业模式 toggled): keep the same page when possible.
+    func reconcile(with order: [TabID]) {
+        select(id, in: order)
+    }
+}
+
+@MainActor
+final class NoticeCenter: ObservableObject {
+    @Published var infoMessage: String?
+    @Published var undoNotice: UndoNotice?
 }
 
 @MainActor
@@ -70,12 +260,26 @@ final class ToolStore: ObservableObject {
     let metadataStore = VersionMetadataStore()
     let downloads: DownloadManager
     let installation = InstallationService()
+    let packageFileRemovals = PackageFileRemovalStore.shared
     lazy var apple = AppleService(signer: signer)
     @Published var settings: ToolSettings {
         didSet {
-            do { LocalResources.defaults.set(try JSONEncoder().encode(settings), forKey: LocalResources.settings) }
-            catch { errorMessage = AppText.text("设置保存失败：\(error.localizedDescription)") }
+            do {
+                let encoded = try JSONEncoder().encode(settings)
+                cacheWrites.async { LocalResources.defaults.set(encoded, forKey: LocalResources.settings) }
+            } catch { errorMessage = AppText.text("设置保存失败：\(error.localizedDescription)") }
             downloads.configure(settings)
+            if oldValue.proMode != settings.proMode {
+                tabs.reconcile(with: tabOrder)
+                if !settings.proMode {
+                    accountNav.removeRoutes { $0 == .credentials }
+                }
+            }
+            let validSourceIDs = Set(settings.versionSources.map(\.id))
+            accountNav.removeRoutes { route in
+                if case .versionSource(let id) = route { return !validSourceIDs.contains(id) }
+                return false
+            }
             // Region or platform changed: refresh the results here, so it also
             // happens when the search page is not on screen (iPad sidebar).
             if oldValue.store != settings.store, hasSearched { search() }
@@ -89,9 +293,21 @@ final class ToolStore: ObservableObject {
     /// it, so switching tabs doesn't make every page that watches the store
     /// rebuild (issue #41).
     let tabs = TabState()
+    let accountNav = AccountNavigation()
+    var tabOrder: [TabID] {
+        var order: [TabID] = [.search, .downloads]
+        if settings.proMode { order.append(.packages) }
+        order.append(contentsOf: [.purchased, .accounts])
+        return order
+    }
+    func selectTab(_ id: TabID) {
+        tabs.select(id, in: tabOrder)
+    }
     var tab: Int {
         get { tabs.selection }
-        set { tabs.selection = newValue }
+        set {
+            tabs.selectIndex(newValue, in: tabOrder)
+        }
     }
     @Published var searchText = ""
     @Published private(set) var searchError: String?
@@ -106,12 +322,19 @@ final class ToolStore: ObservableObject {
     private var appCatalog: [String: [StoreApp]] = [:]
     private var nameCatalog: [AppNameEntry] = []
     @Published private(set) var cacheLoading = true
-    @Published var undoNotice: UndoNotice?
+    let notices = NoticeCenter()
+    var undoNotice: UndoNotice? {
+        get { notices.undoNotice }
+        set { notices.undoNotice = newValue }
+    }
     private var cacheLoadTask: Task<Void, Never>?
     private let cacheWrites = DispatchQueue(label: "iPadn.catalog-writes", qos: .utility)
     private var resultsContext: StoreContext?
     private var favoriteTask: Task<Void, Never>?
     @Published private(set) var accountRemoving: String?
+    @Published var externalDownloadPrompt: ExternalDownloadPrompt?
+    private var pendingExternalURL: URL?
+    private var isImportingBackup = false
 
     private func saveCache<T: Encodable>(_ value: T, filename: String) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -128,7 +351,24 @@ final class ToolStore: ObservableObject {
     @Published private(set) var searchHistory: [SearchHistoryItem] = []
     @Published private(set) var owned: [OwnedApp] = []
     @Published private(set) var ownedLoading = false
-    @Published var errorMessage: String?
+    @Published private(set) var ownedHistoryProgress: (done: Int, total: Int)?
+    private var ownedHistoryState: [String: OwnedHistorySyncState] = [:]
+    struct ErrorAction {
+        let title: String
+        let perform: @MainActor () -> Void
+    }
+
+    @Published var errorMessage: String? {
+        didSet {
+            if errorMessage == nil { errorAction = nil }
+        }
+    }
+    @Published var errorAction: ErrorAction?
+
+    func clearError() {
+        errorAction = nil
+        errorMessage = nil
+    }
     /// Newer store versions of downloaded apps, by `DownloadJob.updateKey`.
     @Published private(set) var availableUpdates: [String: StoreApp] = [:]
     private var updatesChecked: (date: Date, keys: Set<String>)?
@@ -142,7 +382,10 @@ final class ToolStore: ObservableObject {
     private var watchChecked: (date: Date, keys: Set<String>)?
     private var watchRecheck = false
     private var officialVersionCache: [String: (date: Date, versions: [AppVersion])] = [:]
-    @Published var infoMessage: String?
+    var infoMessage: String? {
+        get { notices.infoMessage }
+        set { notices.infoMessage = newValue }
+    }
     /// Apple wants the active account verified before an action can go on.
     /// RootView shows the code page; `retry` runs once it is verified.
     struct VerificationRequest: Identifiable {
@@ -153,7 +396,7 @@ final class ToolStore: ObservableObject {
     @Published var verificationRequest: VerificationRequest?
     /// Opens the code page for the active account, then runs `retry`.
     func requestVerification(retry: (@MainActor () -> Void)? = nil) {
-        guard let id = apple.activeID else { errorMessage = "请先在「账号」中登录 Apple 账号"; return }
+        guard let id = apple.activeID else { errorMessage = AppText.text("请先在「账号」中登录 Apple 账号"); return }
         verificationRequest = VerificationRequest(accountID: id, retry: retry)
     }
     struct DownloadTargetKey: Hashable {
@@ -178,6 +421,9 @@ final class ToolStore: ObservableObject {
     @Published var installingJob: DownloadJob?
     @Published var loginPrompt: LoginPrompt?
     private var prepareTasks: [DownloadTargetKey: Task<Void, Never>] = [:]
+    private var prepareTokens: [DownloadTargetKey: UUID] = [:]
+    private var ownedRefreshTask: Task<Void, Never>?
+    private var ownedRefreshToken = UUID()
     #if DEBUG
     private var visualPreview = false
     #endif
@@ -193,6 +439,7 @@ final class ToolStore: ObservableObject {
     private var ownedByAccount: [String: [OwnedApp]] = [:]
     private var subscriptions = Set<AnyCancellable>()
     private var lastAccountID: String?
+    private var accountSyncTask: Task<Void, Never>?
     private var ownedArtworkAttempted = Set<String>()
 
     init(downloadManager: DownloadManager? = nil) {
@@ -205,19 +452,21 @@ final class ToolStore: ObservableObject {
         }
         if ["https://api.scripting.fun/ipa-plist", "https://xiaobai.app/install"].contains(settings.plistServer) { settings.plistServer = "" }
         downloads.configure(settings)
-        apple.$activeID.sink { [weak self] id in
-            guard let self = self else { return }
+        // Restore the decryption log once per process; runs that did not survive
+        // the last launch are re-labelled "interrupted" there.
+        DecryptRecordStore.shared.load()
+        FairPlayDecryptor.cleanupStaleStaging()
+        apple.$activeID.dropFirst().removeDuplicates().sink { [weak self] id in
+            guard let self else { return }
             self.ownedRevision = UUID()
             self.ownedError = nil
             self.owned = id.flatMap { self.ownedByAccount[$0] } ?? []
             self.ownedListed = [:]
             self.updateLocalResults()
+            Task { @MainActor in self.accountChanged(to: id) }
         }.store(in: &subscriptions)
         // A switch, sign-in or sign-out (not the restored account at launch).
         lastAccountID = apple.activeID
-        apple.$activeID.dropFirst().removeDuplicates().sink { [weak self] id in
-            Task { @MainActor in self?.accountChanged(to: id) }
-        }.store(in: &subscriptions)
         cacheLoadTask = Task { await loadCachedState() }
     }
 
@@ -226,6 +475,7 @@ final class ToolStore: ObservableObject {
             var favorites: [StoreApp] = []
             var watch: [String: WatchRecord] = [:]
             var owned: [String: [OwnedApp]] = [:]
+            var ownedHistoryState: [String: OwnedHistorySyncState] = [:]
             var catalog: [String: [StoreApp]] = [:]
             var names: [AppNameEntry] = []
             var favoritesError: String?
@@ -237,9 +487,10 @@ final class ToolStore: ObservableObject {
             catch { snapshot.favoritesError = AppText.text("关注列表读取失败；已保留原文件。") }
             do { snapshot.owned = try LocalResources.loadChecked([String: [OwnedApp]].self, filename: LocalResources.ownedFilename) ?? [:] }
             catch { snapshot.ownedError = AppText.text("已购缓存读取失败；已保留原文件，不能覆盖其他账号记录。") }
+            snapshot.ownedHistoryState = LocalResources.load([String: OwnedHistorySyncState].self, filename: LocalResources.ownedHistoryStateFilename) ?? [:]
             snapshot.watch = LocalResources.load([String: WatchRecord].self, filename: "watch.json") ?? [:]
             snapshot.catalog = LocalResources.load([String: [StoreApp]].self, filename: "app-catalog.json") ?? [:]
-            snapshot.names = (LocalResources.load([AppNameEntry].self, filename: AppNameCatalog.cacheFile) ?? []) + AppNameCatalog.bundled()
+            snapshot.names = Self.mergeNameEntries((LocalResources.load([AppNameEntry].self, filename: AppNameCatalog.cacheFile) ?? []) + AppNameCatalog.bundled())
             return snapshot
         }.value
         #if DEBUG
@@ -249,6 +500,7 @@ final class ToolStore: ObservableObject {
         }
         #endif
         favorites = snapshot.favorites; watch = snapshot.watch; ownedByAccount = snapshot.owned
+        ownedHistoryState = snapshot.ownedHistoryState
         appCatalog = snapshot.catalog; nameCatalog = snapshot.names
         favoritesStorageError = snapshot.favoritesError; ownedStorageError = snapshot.ownedError
         if let issue = snapshot.favoritesError ?? snapshot.ownedError { errorMessage = issue }
@@ -283,8 +535,8 @@ final class ToolStore: ObservableObject {
         }
         resultsContext = context
         localResults = []
-        updateLocalResults(for: input)
         searching = true; hasSearched = true; searchError = nil; lastSearchTerm = input
+        updateLocalResults(for: input)
         searchTask = Task {
             defer { if self.searchID == id { self.searching = false } }
             do {
@@ -311,11 +563,23 @@ final class ToolStore: ObservableObject {
                 let remoteListedIDs = apps.filter { $0.delisted != true }.map(\.id)
                 let now = Date()
                 for appID in remoteListedIDs { delistedStatusCache[appID] = (now, false) }
+                apps = apps.map { item in
+                    var copy = item
+                    if copy.delisted != true { copy.delisted = false }
+                    return copy
+                }
                 try Task.checkCancellation()
                 guard searchID == id else { return }
                 let catalogPlatformKey = context.platform.rawValue
-                // Cache real listings only, without the long descriptions (kept small for quick saves).
-                let listed = apps.filter { $0.delisted != true }.map { app -> StoreApp in var app = app; app.description = ""; return app }
+                // Cache real listings only, without long descriptions or pinned historical externalVersionIDs.
+                let listed = apps.filter { $0.delisted != true }.map { app -> StoreApp in
+                    var app = app
+                    app.description = ""
+                    if case .appID(_, let versionID) = query, versionID != nil {
+                        app.externalVersionID = nil
+                    }
+                    return app
+                }
                 appCatalog[catalogPlatformKey] = Array(AppSearchIndex.unique(listed + (appCatalog[catalogPlatformKey] ?? [])).prefix(1000))
                 let snapshot = appCatalog
                 cacheWrites.async { try? LocalResources.save(snapshot, filename: "app-catalog.json") }
@@ -333,12 +597,11 @@ final class ToolStore: ObservableObject {
                         startDelistedVerificationIfNeeded(for: term, context: context, accountCountry: accountCountry, queryID: id)
                     }
                 } else {
-                    lastRemoteResults = apps
+                    let uniqueApps = AppSearchRanking.deduplicatePreservingOrder(apps)
+                    lastRemoteResults = uniqueApps
                     lastLocalCandidates = []
                     lastLocalAliases = [:]
-                    results = apps
-                    let remoteIDs = Set(apps.map(\.id))
-                    localResults.removeAll { remoteIDs.contains($0.id) }
+                    publishSearchResults(primary: uniqueApps, secondary: localResults)
                 }
                 // The results are in: missing artwork fills in quietly.
                 searching = false
@@ -380,8 +643,7 @@ final class ToolStore: ObservableObject {
                 return app
             }
         }
-        results = local(results)
-        localResults = local(localResults)
+        publishSearchResults(primary: local(results), secondary: local(localResults))
         let missing = Array(Set((results + localResults)
             .filter { $0.iconURL == nil && !$0.id.isEmpty && $0.id.allSatisfy({ $0.isASCII && $0.isNumber }) }
             .map(\.id))).prefix(50)
@@ -395,10 +657,53 @@ final class ToolStore: ObservableObject {
                 return app
             }
         }
-        results = filled(results)
-        localResults = filled(localResults)
+        publishSearchResults(primary: filled(results), secondary: filled(localResults))
         lastRemoteResults = filled(lastRemoteResults)
         lastLocalCandidates = filled(lastLocalCandidates)
+    }
+
+    nonisolated private static func mergeNameEntries(_ entries: [AppNameEntry]) -> [AppNameEntry] {
+        var merged: [AppNameEntry] = []
+        var indices: [String: Int] = [:]
+        for entry in entries {
+            let trimmedID = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedID.isEmpty else { continue }
+            let key = "\(entry.platform.rawValue)|\(trimmedID)"
+            if let index = indices[key] {
+                let existing = merged[index]
+                var combinedAliases = existing.aliases
+                for candidate in [entry.name] + entry.aliases {
+                    let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty && trimmed != existing.name && !combinedAliases.contains(trimmed) {
+                        combinedAliases.append(trimmed)
+                    }
+                }
+                merged[index] = AppNameEntry(id: existing.id, name: existing.name, aliases: combinedAliases,
+                                             platform: existing.platform, source: existing.source)
+            } else {
+                indices[key] = merged.count
+                merged.append(entry)
+            }
+        }
+        return merged
+    }
+
+    private func publishSearchResults(primary: [StoreApp], secondary: [StoreApp], updatePrimary: Bool = true) {
+        let cleanPrimary = AppSearchRanking.deduplicatePreservingOrder(primary)
+        let primaryIDs = Set(cleanPrimary.map(\.id))
+        let primaryBundles = Set(cleanPrimary.compactMap { app -> String? in
+            let key = app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return key.isEmpty ? nil : key
+        })
+        let cleanSecondary = AppSearchRanking.deduplicatePreservingOrder(secondary).filter { app in
+            guard !primaryIDs.contains(app.id) else { return false }
+            let bundleKey = app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return bundleKey.isEmpty || !primaryBundles.contains(bundleKey)
+        }
+        if updatePrimary {
+            results = cleanPrimary
+        }
+        localResults = cleanSecondary
     }
 
     nonisolated private static func findLocalMatches(
@@ -456,8 +761,7 @@ final class ToolStore: ObservableObject {
             query: term,
             prioritizeDelisted: settings.prioritizeDelistedSearchResults
         )
-        results = arranged.results
-        localResults = arranged.localResults
+        publishSearchResults(primary: arranged.results, secondary: arranged.localResults)
     }
 
     private func startDelistedVerificationIfNeeded(
@@ -541,7 +845,15 @@ final class ToolStore: ObservableObject {
                 Self.findLocalMatches(term: term, platform: context.platform, known: known, directory: directory)
             }.value
             guard !Task.isCancelled, localSearchID == request, searchID == queryID, settings.store == context else { return }
-            let enriched = applyCachedDelistedStatuses(to: match.candidates)
+            let existingIcons = Dictionary(
+                (results + localResults + lastLocalCandidates).compactMap { app in app.iconURL.map { (app.id, $0) } },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let enriched = applyCachedDelistedStatuses(to: match.candidates).map { item -> StoreApp in
+                var copy = item
+                if copy.iconURL == nil { copy.iconURL = existingIcons[copy.id] ?? localArtwork(copy.id) }
+                return copy
+            }
             lastLocalCandidates = enriched
             lastLocalAliases = match.aliases
             let currentRemote = lastRemoteResults.isEmpty ? results : lastRemoteResults
@@ -551,15 +863,21 @@ final class ToolStore: ObservableObject {
             if !searching && !lastRemoteResults.isEmpty {
                 // Background catalogs or late delisted probes can promote local matches;
                 // update `results` together when promotions change so items never vanish.
-                if results.map(\.id) != arranged.results.map(\.id) || results.map(\.isDelisted) != arranged.results.map(\.isDelisted) {
-                    results = arranged.results
-                }
-                localResults = arranged.localResults
+                let shouldUpdatePrimary = results.map(\.id) != arranged.results.map(\.id)
+                    || results.map(\.isDelisted) != arranged.results.map(\.isDelisted)
+                publishSearchResults(
+                    primary: shouldUpdatePrimary ? arranged.results : results,
+                    secondary: arranged.localResults,
+                    updatePrimary: shouldUpdatePrimary
+                )
             } else {
                 // Keep skeletons clear while remote search is in flight (or offline/preview)
                 // without losing promoted local candidates into an unassigned `results` array.
-                let displayedIDs = Set(results.map(\.id))
-                localResults = (arranged.results + arranged.localResults).filter { !displayedIDs.contains($0.id) }
+                publishSearchResults(
+                    primary: results,
+                    secondary: arranged.results + arranged.localResults,
+                    updatePrimary: false
+                )
             }
         }
     }
@@ -574,7 +892,7 @@ final class ToolStore: ObservableObject {
         do {
             let entries = try await AppNameCatalog.updated()
             try Task.checkCancellation()
-            nameCatalog = entries + AppNameCatalog.bundled()
+            nameCatalog = Self.mergeNameEntries(entries + AppNameCatalog.bundled())
             cacheWrites.async { try? LocalResources.save(entries, filename: AppNameCatalog.cacheFile) }
             updateLocalResults()
         } catch { } // Bundled and cached names remain searchable without a connection.
@@ -586,11 +904,20 @@ final class ToolStore: ObservableObject {
     private func accountChanged(to id: String?) {
         // Re-login and token refresh select the same account again: not a switch.
         guard id != lastAccountID else { return }
+        accountSyncTask?.cancel()
+        accountSyncTask = nil
+        ownedRefreshTask?.cancel()
+        ownedRefreshTask = nil
         for task in prepareTasks.values { task.cancel() }
         prepareTasks.removeAll()
+        prepareTokens.removeAll()
         preparingDownloads.removeAll()
         let previous = lastAccountID
         lastAccountID = id
+        if isImportingBackup {
+            // Backup import restores its own storefront settings and displays its own summary banner.
+            return
+        }
         guard let id, let account = apple.accounts.first(where: { $0.id == id }) else {
             // Removing the signed-in account reports its own confirmation.
             if let previous, apple.accounts.contains(where: { $0.id == previous }) { infoMessage = AppText.text("已退出登录") }
@@ -599,10 +926,16 @@ final class ToolStore: ObservableObject {
         infoMessage = AppText.text("已切换到 \(account.name.isEmpty ? account.id : account.name)")
         let switchedID = id
         let storefrontCountry = StoreService.country(forStorefront: account.storeFront)
-        // Let the notice banner begin rendering before encoding settings / firing search & purchase sync.
-        Task { @MainActor [weak self] in
-            await Task.yield()
-            guard let self, self.lastAccountID == switchedID else { return }
+        let debounce = tabs.id == .accounts
+        // Debounce rapid account taps on the Accounts page so switching through several accounts
+        // does not contend with the floating notice animation or fire redundant network requests.
+        accountSyncTask = Task { @MainActor [weak self] in
+            if debounce {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            } else {
+                await Task.yield()
+            }
+            guard !Task.isCancelled, let self, self.lastAccountID == switchedID else { return }
             if let country = storefrontCountry, self.settings.store.country != country {
                 // Changing the region re-runs the search (see settings).
                 self.settings.store.country = country
@@ -629,7 +962,7 @@ final class ToolStore: ObservableObject {
     func cancelSearch() { searchTask?.cancel(); localSearchTask?.cancel(); delistedVerifyTask?.cancel(); delistedVerifyTask = nil; searchID = UUID(); searching = false; hasSearched = !results.isEmpty || !localResults.isEmpty; searchError = nil }
     func clearSearch() {
         cancelSearch(); searchText = ""; results = []; localResults = []; hasSearched = false; lastSearchTerm = ""
-        lastRemoteResults = []; lastLocalCandidates = []; lastLocalAliases = [:]
+        lastRemoteResults = []; lastLocalCandidates = []; lastLocalAliases = [:]; resultsContext = nil
     }
     func isFavorite(_ app: StoreApp) -> Bool { favorites.contains { $0.id == app.id } }
     func toggleFavorite(_ app: StoreApp) {
@@ -837,44 +1170,282 @@ final class ToolStore: ObservableObject {
         persistHistory()
     }
 
-    private var downloadUndoTokens: [UUID] = []
-    private var downloadUndoNoticeID: UUID?
-    func removeDownloadWithUndo(_ id: UUID) async throws {
-        guard let receipt = try await downloads.removeReversibly(id) else { return }
+    private enum RemovalUndoStyle {
+        case tasks
+        case packages
+    }
+
+    private struct StagedUndoItem {
+        let token: UUID
+        let count: Int
+    }
+    private var downloadUndoItems: [StagedUndoItem] = []
+    #if canImport(TestFlightKit)
+    private var tfUndoItems: [StagedUndoItem] = []
+    #endif
+    private var packageFileUndoItems: [StagedUndoItem] = []
+    private var removalUndoStyle: RemovalUndoStyle = .tasks
+    private var removalUndoNoticeID: UUID?
+
+    private func presentRemovalUndoNotice(
+        created: Date,
+        addedDownloads: [StagedUndoItem] = [],
+        addedTF: [StagedUndoItem] = [],
+        addedPackageFiles: [StagedUndoItem] = [],
+        style: RemovalUndoStyle = .tasks
+    ) {
         let reusingBanner = undoNotice?.id != nil
-            && undoNotice?.id == downloadUndoNoticeID
+            && undoNotice?.id == removalUndoNoticeID
             && Date().timeIntervalSince(undoNotice?.created ?? .distantPast) < UndoNotice.duration
         if !reusingBanner {
-            downloadUndoTokens.removeAll()
+            downloadUndoItems.removeAll()
+            #if canImport(TestFlightKit)
+            tfUndoItems.removeAll()
+            #endif
+            packageFileUndoItems.removeAll()
+            removalUndoStyle = style
+        } else if removalUndoStyle != style {
+            removalUndoStyle = .tasks
         }
-        downloadUndoTokens.append(receipt.token)
-        let tokens = downloadUndoTokens
-        downloads.extendRemovalUndo(tokens, until: receipt.created.addingTimeInterval(UndoNotice.duration))
+        downloadUndoItems.append(contentsOf: addedDownloads)
+        #if canImport(TestFlightKit)
+        tfUndoItems.append(contentsOf: addedTF)
+        #endif
+        packageFileUndoItems.append(contentsOf: addedPackageFiles)
+
+        let dlTokens = downloadUndoItems.map(\.token)
+        let pkgTokens = packageFileUndoItems.map(\.token)
+        let deadline = created.addingTimeInterval(UndoNotice.duration)
+        if !dlTokens.isEmpty {
+            downloads.extendRemovalUndo(dlTokens, until: deadline)
+        }
+        if !pkgTokens.isEmpty {
+            packageFileRemovals.extendRemovalUndo(pkgTokens, until: deadline)
+        }
+        #if canImport(TestFlightKit)
+        let tfTokens = tfUndoItems.map(\.token)
+        if !tfTokens.isEmpty {
+            TFProductIndex.shared.extendRemovalUndo(tfTokens, until: deadline)
+        }
+        let totalCount = downloadUndoItems.reduce(0) { $0 + $1.count }
+            + tfUndoItems.reduce(0) { $0 + $1.count }
+            + packageFileUndoItems.reduce(0) { $0 + $1.count }
+        #else
+        let totalCount = downloadUndoItems.reduce(0) { $0 + $1.count }
+            + packageFileUndoItems.reduce(0) { $0 + $1.count }
+        #endif
+        guard totalCount > 0 else { return }
+
         let noticeID = reusingBanner ? (undoNotice?.id ?? UUID()) : UUID()
         let revision = reusingBanner ? (undoNotice?.revision ?? 0) + 1 : 1
-        let notice = UndoNotice(id: noticeID, revision: revision, created: receipt.created,
-            message: AppText.text("已删除 \(tokens.count) 项任务与文件")) { [weak self] notice in
+        let bannerText = removalUndoStyle == .packages
+            ? AppText.text("已删除 \(totalCount) 个应用包")
+            : AppText.text("已删除 \(totalCount) 项任务与文件")
+        let notice = UndoNotice(
+            id: noticeID,
+            revision: revision,
+            created: created,
+            message: bannerText
+        ) { [weak self] notice in
             guard let self else { return }
             Task { @MainActor in
-                do { try await self.downloads.undoRemovalGroup(tokens) }
-                catch {
-                    self.errorMessage = error.localizedDescription
-                    self.rearmUndoNotice(notice, downloadNotice: true)
+                var firstError: Error?
+                if !dlTokens.isEmpty {
+                    do {
+                        try await self.downloads.undoRemovalGroup(dlTokens)
+                        FairPlayPresentation.shared.markFilesChanged()
+                    } catch { firstError = firstError ?? error }
+                }
+                #if canImport(TestFlightKit)
+                if !tfTokens.isEmpty {
+                    do { try TFProductIndex.shared.undoRemovalGroup(tfTokens) }
+                    catch { firstError = firstError ?? error }
+                }
+                #endif
+                if !pkgTokens.isEmpty {
+                    do { try self.packageFileRemovals.undoRemovalGroup(pkgTokens) }
+                    catch { firstError = firstError ?? error }
+                }
+                if let firstError {
+                    self.errorMessage = firstError.localizedDescription
+                    self.rearmUndoNotice(notice, removalNotice: true)
+                } else {
+                    UX.feedback()
                 }
             }
         }
         undoNotice = notice
-        downloadUndoNoticeID = notice.id
+        removalUndoNoticeID = notice.id
+    }
+
+    #if canImport(TestFlightKit)
+    func removeTFProductWithUndo(_ item: TFProductItem, fromPackages: Bool = false) throws {
+        guard let receipt = try TFProductIndex.shared.removeReversibly(item) else {
+            infoMessage = fromPackages ? AppText.text("已删除 1 个应用包") : AppText.text("已删除 1 项任务与文件")
+            return
+        }
+        presentRemovalUndoNotice(
+            created: receipt.created,
+            addedTF: [StagedUndoItem(token: receipt.token, count: 1)],
+            style: fromPackages ? .packages : .tasks
+        )
+    }
+
+    func removeDownloadsBatchImmediately(jobIDs: Set<UUID>, tfItems: [TFProductItem]) async throws {
+        var removed = 0
+        var firstError: Error?
+        if !jobIDs.isEmpty {
+            do { removed += try await downloads.removeBatch(jobIDs) }
+            catch { firstError = firstError ?? error }
+        }
+        for item in tfItems {
+            TFProductIndex.shared.delete(item)
+            removed += 1
+        }
+        if removed > 0 {
+            FairPlayPresentation.shared.markFilesChanged()
+            infoMessage = AppText.text("已删除 \(removed) 项任务与文件")
+        }
+        if let firstError { throw firstError }
+    }
+
+    func removeDownloadsBatchWithUndo(jobIDs: Set<UUID>, tfItems: [TFProductItem]) async throws {
+        var addedDownloads: [StagedUndoItem] = []
+        var addedTF: [StagedUndoItem] = []
+        var latestCreated = Date()
+        var firstError: Error?
+        var nonReversibleCount = 0
+
+        if !jobIDs.isEmpty {
+            do {
+                if let receipt = try await downloads.removeBatchReversibly(jobIDs) {
+                    FairPlayPresentation.shared.markFilesChanged()
+                    addedDownloads.append(StagedUndoItem(token: receipt.token, count: receipt.count))
+                    latestCreated = max(latestCreated, receipt.created)
+                }
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        for item in tfItems {
+            do {
+                if let receipt = try TFProductIndex.shared.removeReversibly(item) {
+                    addedTF.append(StagedUndoItem(token: receipt.token, count: 1))
+                    latestCreated = max(latestCreated, receipt.created)
+                } else {
+                    nonReversibleCount += 1
+                }
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+
+        if !addedDownloads.isEmpty || !addedTF.isEmpty {
+            presentRemovalUndoNotice(created: latestCreated, addedDownloads: addedDownloads, addedTF: addedTF)
+        } else if nonReversibleCount > 0 {
+            infoMessage = AppText.text("已删除 \(nonReversibleCount) 项任务与文件")
+        }
+        if let firstError { throw firstError }
+    }
+
+    func removeTFProductWithUndo(for app: TFBetaApp) {
+        let model = TFHomeModel.shared
+        let bundle = (model.details[app.id]?.bundleID ?? "").isEmpty ? app.bundleID : (model.details[app.id]?.bundleID ?? app.bundleID)
+        let lower = bundle.lowercased()
+        let matched = TFProductIndex.shared.items.first {
+            $0.appID == app.id || (!lower.isEmpty && $0.bundleID.lowercased() == lower)
+        }
+        if let item = matched {
+            do {
+                try removeTFProductWithUndo(item)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
+        if let url = model.productURL(for: app) {
+            let resolvedBundle = !bundle.isEmpty ? bundle : url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            let synthetic = TFProductItem(
+                appID: app.id,
+                bundleID: resolvedBundle,
+                displayName: model.details[app.id]?.name ?? app.name,
+                shortVersion: model.details[app.id]?.shortVersion ?? app.latestVersion ?? "",
+                buildVersion: model.details[app.id]?.buildVersion ?? "",
+                fileURL: url,
+                fileSize: size,
+                modifiedAt: Date(),
+                iconURL: model.iconFiles[app.id],
+                iconColors: model.iconColors[app.id]
+            )
+            do {
+                try removeTFProductWithUndo(synthetic)
+                return
+            } catch {
+                errorMessage = error.localizedDescription
+                return
+            }
+        }
+        model.deleteLocalProduct(app)
+    }
+    #else
+    func removeDownloadsBatchImmediately(jobIDs: Set<UUID>) async throws {
+        guard !jobIDs.isEmpty else { return }
+        let removed = try await downloads.removeBatch(jobIDs)
+        if removed > 0 {
+            FairPlayPresentation.shared.markFilesChanged()
+            infoMessage = AppText.text("已删除 \(removed) 项任务与文件")
+        }
+    }
+
+    func removeDownloadsBatchWithUndo(jobIDs: Set<UUID>) async throws {
+        guard let receipt = try await downloads.removeBatchReversibly(jobIDs) else { return }
+        FairPlayPresentation.shared.markFilesChanged()
+        presentRemovalUndoNotice(created: receipt.created, addedDownloads: [StagedUndoItem(token: receipt.token, count: receipt.count)])
+    }
+    #endif
+    func removeDownloadWithUndo(_ id: UUID, fromPackages: Bool = false) async throws {
+        guard let receipt = try await downloads.removeReversibly(id) else { return }
+        FairPlayPresentation.shared.markFilesChanged()
+        presentRemovalUndoNotice(
+            created: receipt.created,
+            addedDownloads: [StagedUndoItem(token: receipt.token, count: 1)],
+            style: fromPackages ? .packages : .tasks
+        )
+    }
+
+    func removePackageFileWithUndo(_ url: URL) throws {
+        guard let receipt = try packageFileRemovals.removeFileReversibly(at: url) else {
+            infoMessage = AppText.text("已删除文件")
+            return
+        }
+        presentRemovalUndoNotice(
+            created: receipt.created,
+            addedPackageFiles: [StagedUndoItem(token: receipt.token, count: 1)],
+            style: .packages
+        )
+    }
+
+    func removeDecryptOutputWithUndo(recordID: UUID, fileURL: URL) throws {
+        guard let receipt = try packageFileRemovals.removeDecryptOutputReversibly(recordID: recordID, fileURL: fileURL) else {
+            infoMessage = AppText.text("已删除产物文件")
+            return
+        }
+        presentRemovalUndoNotice(
+            created: receipt.created,
+            addedPackageFiles: [StagedUndoItem(token: receipt.token, count: 1)],
+            style: .packages
+        )
     }
     func undoLastAction() {
         let notice = undoNotice; undoNotice = nil
         guard let notice, Date().timeIntervalSince(notice.created) < UndoNotice.duration else { return }
         notice.restore(notice)
     }
-    private func rearmUndoNotice(_ notice: UndoNotice, downloadNotice: Bool = false) {
+    private func rearmUndoNotice(_ notice: UndoNotice, removalNotice: Bool = false) {
         guard undoNotice == nil, Date().timeIntervalSince(notice.created) < UndoNotice.duration else { return }
         undoNotice = notice
-        if downloadNotice { downloadUndoNoticeID = notice.id }
+        if removalNotice { removalUndoNoticeID = notice.id }
     }
     private func persistHistory() {
         if let data = try? JSONEncoder().encode(searchHistory) { LocalResources.defaults.set(data, forKey: LocalResources.searchHistory) }
@@ -1002,6 +1573,11 @@ final class ToolStore: ObservableObject {
         try await versions.clearCache()
         try await metadataStore.clearCache()
         officialVersionCache.removeAll()
+    }
+
+    func invalidateOfficialVersionCache(for appID: String) {
+        let suffix = "|\(appID)"
+        officialVersionCache = officialVersionCache.filter { !$0.key.hasSuffix(suffix) }
     }
 
     /// Every version Apple lists for the active account. Never claims a license.
@@ -1147,71 +1723,139 @@ final class ToolStore: ObservableObject {
             requiringIcon: includingIcon && platform.supportsIPA,
             knownVersion: baselineKnown == AppVersion.unknown ? nil : baselineKnown,
             allowCached: allowCachedMeta
-        ) { @MainActor [apple] in
-            if platform == .macOS {
-                // A Mac package cannot be read in part; Apple's ticket names the version.
-                let offer = try await apple.macPackageOffer(app, versionID: versionID, useCache: useCache,
-                                                            allowLicenseAcquisition: false)
-                guard !offer.displayVersion.isEmpty else { throw RemoteZip.Failure.notFound }
-                return VersionMetadata(version: VersionService.preferredVersion(offer.displayVersion, over: baselineKnown, rejectingID: versionID),
-                                       released: nil, ticketChecked: true, metadataSchema: VersionMetadata.currentSchema)
-            }
-            let ticket = try await apple.versionTicketDetails(appID: app.id, versionID: versionID, useCache: useCache)
-            var ticketVersion = ticket.displayVersion
-            if VersionService.isLikelyStaleLatestFallback(
-                   ticketVersion, versionID: versionID, appVersion: appVersionSnapshot, versions: effectiveVersions
-               ) {
-                let buildCandidate = VersionService.sanitizedVersion(ticket.buildVersion, rejectingID: versionID)
-                if buildCandidate != AppVersion.unknown,
-                   !VersionService.isLikelyStaleLatestFallback(
-                       buildCandidate, versionID: versionID, appVersion: appVersionSnapshot, versions: effectiveVersions
-                   ) {
-                    ticketVersion = buildCandidate
-                } else {
-                    ticketVersion = ""
-                }
-            }
-            let baselinePref = VersionService.versionPreference(baselineKnown, rejectingID: versionID)
-            let ticketPref = VersionService.versionPreference(ticketVersion, rejectingID: versionID)
-            let trustedMarketing = baselinePref >= 2 ? baselineKnown : nil
-            let preferredForRemoteZip = trustedMarketing ?? ((ticketPref >= baselinePref && !ticketVersion.isEmpty && baselinePref == 0) ? nil : (baselineKnown == AppVersion.unknown ? nil : baselineKnown))
-            let previewVersion = trustedMarketing ?? ((ticketPref >= baselinePref && !ticketVersion.isEmpty) ? ticketVersion : baselineKnown)
-            if previewVersion != AppVersion.unknown || ticket.fileSize != nil {
-                onMetadata?(VersionMetadata(version: previewVersion, released: nil,
-                                            packageSize: ticket.fileSize, ticketChecked: true,
-                                            metadataSchema: VersionMetadata.currentSchema))
-            }
-            do {
-                let resources = try await RemoteZip.versionResources(
-                    HTTPRangeReader(url: ticket.url),
-                    includingIcon: includingIcon,
-                    preferredVersion: preferredForRemoteZip,
-                    onMetadata: { value in await onMetadata?(value) }
-                )
-                var metadata = resources.metadata
-                if let trustedMarketing {
-                    metadata.version = trustedMarketing
-                } else if metadata.version == AppVersion.unknown && !ticketVersion.isEmpty {
-                    metadata.version = ticketVersion
-                }
-                metadata.ticketChecked = true
-                metadata.metadataSchema = VersionMetadata.currentSchema
-                if metadata.packageSize == nil { metadata.packageSize = ticket.fileSize }
-                if let icon = resources.icon {
-                    do { try await metadataStore.saveIcon(icon, key: key) }
-                    catch { metadata.iconAvailable = nil }
-                }
-                return metadata
-            } catch RemoteZip.Failure.notFound where previewVersion != AppVersion.unknown || ticket.fileSize != nil,
-                    RemoteZip.Failure.unreadable where previewVersion != AppVersion.unknown || ticket.fileSize != nil {
-                return VersionMetadata(version: previewVersion, released: nil,
-                                       packageSize: ticket.fileSize, iconAvailable: includingIcon ? false : nil,
-                                       ticketChecked: true, metadataSchema: VersionMetadata.currentSchema)
-            }
+        ) { [apple] in
+            try await Self.fetchVersionMetadata(
+                apple: apple,
+                app: app,
+                platform: platform,
+                versionID: versionID,
+                useCache: useCache,
+                includingIcon: includingIcon,
+                baselineKnown: baselineKnown,
+                appVersionSnapshot: appVersionSnapshot,
+                effectiveVersions: effectiveVersions,
+                key: key,
+                metadataStore: metadataStore,
+                onMetadata: onMetadata
+            )
         }
         await reconcileVersionNumber(platform: platform, appID: app.id, versionID: versionID,
                                      version: loaded.version, replaceStaleDotless: previousWasStale || knownWasStaleFallback)
         return loaded
+    }
+
+    /// Runs remote ZIP inspection and PNG normalization off `@MainActor` so scrolling never
+    /// competes with main-thread layout or rendering.
+    private nonisolated static func fetchVersionMetadata(
+        apple: AppleService,
+        app: StoreApp,
+        platform: AppPlatform,
+        versionID: String,
+        useCache: Bool,
+        includingIcon: Bool,
+        baselineKnown: String,
+        appVersionSnapshot: String,
+        effectiveVersions: [AppVersion],
+        key: String,
+        metadataStore: VersionMetadataStore,
+        onMetadata: (@MainActor @Sendable (VersionMetadata) -> Void)?
+    ) async throws -> VersionMetadata {
+        if platform == .macOS {
+            // A Mac package cannot be read in part; Apple's ticket names the version.
+            let offer = try await apple.macPackageOffer(app, versionID: versionID, useCache: useCache,
+                                                        allowLicenseAcquisition: false)
+            guard !offer.displayVersion.isEmpty else { throw RemoteZip.Failure.notFound }
+            return VersionMetadata(version: VersionService.preferredVersion(offer.displayVersion, over: baselineKnown, rejectingID: versionID),
+                                   released: nil, ticketChecked: true, metadataSchema: VersionMetadata.currentSchema)
+        }
+        let ticket = try await apple.versionTicketDetails(appID: app.id, versionID: versionID, useCache: useCache)
+        var ticketVersion = ticket.displayVersion
+        if VersionService.isLikelyStaleLatestFallback(
+               ticketVersion, versionID: versionID, appVersion: appVersionSnapshot, versions: effectiveVersions
+           ) {
+            let buildCandidate = VersionService.sanitizedVersion(ticket.buildVersion, rejectingID: versionID)
+            if buildCandidate != AppVersion.unknown,
+               !VersionService.isLikelyStaleLatestFallback(
+                   buildCandidate, versionID: versionID, appVersion: appVersionSnapshot, versions: effectiveVersions
+               ) {
+                ticketVersion = buildCandidate
+            } else {
+                ticketVersion = ""
+            }
+        }
+        let baselinePref = VersionService.versionPreference(baselineKnown, rejectingID: versionID)
+        let ticketPref = VersionService.versionPreference(ticketVersion, rejectingID: versionID)
+        let trustedMarketing = baselinePref >= 2 ? baselineKnown : nil
+        let preferredForRemoteZip = trustedMarketing ?? ((ticketPref >= baselinePref && !ticketVersion.isEmpty && baselinePref == 0) ? nil : (baselineKnown == AppVersion.unknown ? nil : baselineKnown))
+        let previewVersion = trustedMarketing ?? ((ticketPref >= baselinePref && !ticketVersion.isEmpty) ? ticketVersion : baselineKnown)
+        if previewVersion != AppVersion.unknown || ticket.fileSize != nil {
+            await onMetadata?(VersionMetadata(version: previewVersion, released: nil,
+                                              packageSize: ticket.fileSize, ticketChecked: true,
+                                              metadataSchema: VersionMetadata.currentSchema))
+        }
+        do {
+            let forwardMetadata: (@Sendable (VersionMetadata) async -> Void)? = onMetadata.map { handler in
+                { @Sendable value in await handler(value) }
+            }
+            let resources = try await RemoteZip.versionResources(
+                HTTPRangeReader(url: ticket.url),
+                includingIcon: includingIcon,
+                preferredVersion: preferredForRemoteZip,
+                onMetadata: forwardMetadata
+            )
+            var metadata = resources.metadata
+            if let trustedMarketing {
+                metadata.version = trustedMarketing
+            } else if metadata.version == AppVersion.unknown && !ticketVersion.isEmpty {
+                metadata.version = ticketVersion
+            }
+            metadata.ticketChecked = true
+            metadata.metadataSchema = VersionMetadata.currentSchema
+            if metadata.packageSize == nil { metadata.packageSize = ticket.fileSize }
+            if let icon = resources.icon {
+                do { try await metadataStore.saveIcon(icon, key: key) }
+                catch { metadata.iconAvailable = nil }
+            }
+            return metadata
+        } catch RemoteZip.Failure.notFound where previewVersion != AppVersion.unknown || ticket.fileSize != nil,
+                RemoteZip.Failure.unreadable where previewVersion != AppVersion.unknown || ticket.fileSize != nil {
+            // Never permanently mark iconAvailable = false when Info.plist itself could not be read;
+            // transient range/ZIP failures stay retryable instead of poisoning the icon cache.
+            return VersionMetadata(version: previewVersion, released: nil,
+                                   packageSize: ticket.fileSize, iconAvailable: nil,
+                                   ticketChecked: true, metadataSchema: VersionMetadata.currentSchema)
+        }
+    }
+
+    func versionMetadataKey(app: StoreApp, versionID: String) -> String {
+        VersionMetadataStore.key(platform: settings.store.platform, appID: app.id, versionID: versionID)
+    }
+
+    var isVisualPreview: Bool {
+        #if DEBUG
+        return visualPreview
+        #else
+        return false
+        #endif
+    }
+
+    func cachedMemoryVersionImage(app: StoreApp, versionID: String) -> UIImage? {
+        #if DEBUG
+        if visualPreview { return nil }
+        #endif
+        return VersionIconCache.cached(versionMetadataKey(app: app, versionID: versionID))
+    }
+
+    func cachedSatisfiedVersionMetadata(app: StoreApp, versionID: String, requiringIcon: Bool) async -> VersionMetadata? {
+        #if DEBUG
+        if visualPreview { return nil }
+        #endif
+        let platform = settings.store.platform
+        return await metadataStore.satisfiedCached(
+            VersionMetadataStore.key(platform: platform, appID: app.id, versionID: versionID),
+            requiringPackageSize: platform.supportsIPA,
+            requiringIcon: requiringIcon && platform.supportsIPA
+        )
     }
 
     func cachedVersionImage(app: StoreApp, versionID: String) async -> UIImage? {
@@ -1221,8 +1865,7 @@ final class ToolStore: ObservableObject {
             return data.flatMap(UIImage.init(data:))
         }
         #endif
-        return await metadataStore.image(VersionMetadataStore.key(
-            platform: settings.store.platform, appID: app.id, versionID: versionID))
+        return await VersionIconCache.load(versionMetadataKey(app: app, versionID: versionID))
     }
 
     func cachedVersionIcon(app: StoreApp, versionID: String) async -> Data? {
@@ -1270,6 +1913,7 @@ final class ToolStore: ObservableObject {
         }
         for key in keys {
             prepareTasks.removeValue(forKey: key)?.cancel()
+            prepareTokens.removeValue(forKey: key)
             preparingDownloads.remove(key)
         }
     }
@@ -1363,7 +2007,7 @@ final class ToolStore: ObservableObject {
                 if job.rawFormat == nil {
                     installingJob = job
                 } else {
-                    tab = 1
+                    selectTab(.downloads)
                 }
                 return
             case .failed:
@@ -1424,10 +2068,12 @@ final class ToolStore: ObservableObject {
                                                  switchToDownloadsTab: false)
                 } else {
                     let offer = try await SAPSigner.$userInitiated.withValue(true) {
-                        try await self.apple.macPackageOffer(app, versionID: targetVersionID, useCache: self.settings.useSignerCache)
+                        try await self.apple.macPackageOffer(app, versionID: targetVersionID, useCache: self.settings.useSignerCache,
+                                                             selectedCountry: self.settings.store.country)
                     }
                     try Task.checkCancellation()
                     try self.downloads.enqueueOfficialMacPackage(offer, for: app)
+                    self.invalidateOfficialVersionCache(for: app.id)
                 }
                 onEnqueued?()
             }
@@ -1442,11 +2088,16 @@ final class ToolStore: ObservableObject {
         operation: @escaping @MainActor () async throws -> Void
     ) {
         guard prepareTasks[key] == nil else { return }
+        let token = UUID()
+        prepareTokens[key] = token
         preparingDownloads.insert(key)
         prepareTasks[key] = Task {
             defer {
-                preparingDownloads.remove(key)
-                prepareTasks.removeValue(forKey: key)
+                if prepareTokens[key] == token {
+                    preparingDownloads.remove(key)
+                    prepareTasks.removeValue(forKey: key)
+                    prepareTokens.removeValue(forKey: key)
+                }
             }
             do {
                 try await operation()
@@ -1457,8 +2108,42 @@ final class ToolStore: ObservableObject {
                 if let onRequireReauthentication { onRequireReauthentication(apple.activeID) }
                 else { loginPrompt = LoginPrompt(accountID: apple.activeID, retry: retry) }
             } catch is CancellationError { }
-            catch { errorMessage = error.localizedDescription }
+            catch let regionError as AppleStorefrontDownloadError {
+                presentStorefrontDownloadError(regionError, retry: retry)
+            }
+            catch {
+                errorAction = nil
+                errorMessage = error.localizedDescription
+            }
         }
+    }
+
+    private func presentStorefrontDownloadError(_ error: AppleStorefrontDownloadError, retry: @escaping @MainActor () -> Void) {
+        if let targetCountry = error.targetCountry?.uppercased(),
+           let matching = apple.accounts.first(where: {
+               $0.id != apple.activeID && $0.hasValidSession &&
+               StoreService.country(forStorefront: $0.storeFront)?.uppercased() == targetCountry
+           }) {
+            let storeLabel = StoreRegions.name(targetCountry)
+            errorAction = ErrorAction(title: AppText.text("切换并重试")) {
+                self.apple.select(matching.id)
+                Task { @MainActor in
+                    await Task.yield()
+                    retry()
+                }
+            }
+            if case .accountRegionMismatch(let accountRegion, _) = error.reason {
+                let accountLabel = StoreRegions.name(accountRegion)
+                errorMessage = AppText.text("账号地区（\(accountLabel)）与搜索地区（\(storeLabel)）不一致，将切换至 \(matching.id)。")
+            } else {
+                errorMessage = error.localizedDescription + "\n" + AppText.text("可切换至 \(storeLabel) 账号（\(matching.id)）。")
+            }
+            return
+        }
+        errorAction = ErrorAction(title: AppText.text("切换账号")) {
+            self.selectTab(.accounts)
+        }
+        errorMessage = error.localizedDescription
     }
 
     func startDownload(app: StoreApp, versionID: String?, marketingVersion: String? = nil, switchToDownloadsTab: Bool = false) async throws {
@@ -1476,6 +2161,7 @@ final class ToolStore: ObservableObject {
             }
         }
         try downloads.enqueue(asset)
+        invalidateOfficialVersionCache(for: app.id)
         if versionID == nil,
            let extID = asset.app.externalVersionID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !extID.isEmpty {
@@ -1486,10 +2172,9 @@ final class ToolStore: ObservableObject {
             func patched(_ apps: [StoreApp]) -> [StoreApp] {
                 apps.map { var item = $0; if item.id == app.id && item.iconURL == nil { item.iconURL = icon }; return item }
             }
-            results = patched(results)
-            localResults = patched(localResults)
+            publishSearchResults(primary: patched(results), secondary: patched(localResults))
         }
-        if switchToDownloadsTab { tab = 1 }
+        if switchToDownloadsTab { selectTab(.downloads) }
     }
 
     /// Compares finished downloads with the store's current versions. Runs
@@ -1553,29 +2238,42 @@ final class ToolStore: ObservableObject {
     @Published private(set) var appUpdateChecking = false
     private(set) var appUpdateDiagnostic = "No update check attempted in this session."
 
-    /// Looks for a newer iPadn release at most every 12 hours unless forced.
+    /// Automatic check cooldown (1 hour; manual checks bypass this).
+    static let autoUpdateCheckInterval: TimeInterval = 3600
+
+    /// Looks for a newer iPadn release at most once per `autoUpdateCheckInterval` unless forced.
     /// Returns whether the check reached GitHub.
     @discardableResult
-    func checkAppUpdate(force: Bool = false) async -> Bool {
+    func checkAppUpdate(force: Bool = false, session: URLSession = .shared) async -> Bool {
         #if DEBUG
         if visualPreview { return false }
         #endif
         let key = "storage_appUpdateChecked"
-        if !force, let last = LocalResources.defaults.object(forKey: key) as? Date, Date().timeIntervalSince(last) < 12 * 3600 {
-            if appUpdate == nil, let data = LocalResources.defaults.data(forKey: "storage_appUpdate") {
-                appUpdate = AppUpdateService.newer(try? JSONDecoder().decode(AppRelease.self, from: data))
+        let cachedRelease: AppRelease? = LocalResources.defaults.data(forKey: "storage_appUpdate")
+            .flatMap { try? JSONDecoder().decode(AppRelease.self, from: $0) }
+        // Upgrade legacy single-URL cache entries where `package` mistakenly pointed at `-lite-`.
+        let legacyLiteOnlyCache = cachedRelease.map {
+            ($0.package?.lastPathComponent.lowercased().contains("-lite") == true) && $0.litePackage == nil
+        } ?? false
+        if !force, !legacyLiteOnlyCache,
+           let last = LocalResources.defaults.object(forKey: key) as? Date,
+           Date().timeIntervalSince(last) < Self.autoUpdateCheckInterval {
+            if appUpdate == nil, let cachedRelease {
+                appUpdate = AppUpdateService.newer(cachedRelease)
             }
             return true
         }
         guard !appUpdateChecking else { return false }
         appUpdateChecking = true
         defer { appUpdateChecking = false }
-        guard let latest = await AppUpdateService.latest(report: { self.appUpdateDiagnostic = $0 }) else { return false }
+        guard let latest = await AppUpdateService.latest(session: session, report: { self.appUpdateDiagnostic = $0 }) else { return false }
         LocalResources.defaults.set(Date(), forKey: key)
         LocalResources.defaults.set(try? JSONEncoder().encode(latest), forKey: "storage_appUpdate")
         appUpdate = AppUpdateService.newer(latest)
         // Installed already: the kept package is no longer needed.
-        if appUpdate == nil { AppUpdateService.removeDownloads() }
+        if appUpdate == nil {
+            AppUpdateService.removeDownloads()
+        }
         return true
     }
 
@@ -1722,6 +2420,7 @@ final class ToolStore: ObservableObject {
                 store: StoreContext(country: settings.store.country, platform: platform), useCache: settings.useSignerCache)
             if asset.app.iconURL == nil { asset.app.iconURL = app.iconURL }
             try downloads.enqueue(asset)
+            invalidateOfficialVersionCache(for: app.id)
         }
         return true
     }
@@ -1743,6 +2442,7 @@ final class ToolStore: ObservableObject {
                                                       useCache: settings.useSignerCache)
                     if asset.app.iconURL == nil { asset.app.iconURL = app.iconURL }
                     try downloads.enqueue(asset)
+                    invalidateOfficialVersionCache(for: app.id)
                 }
                 added += 1
             } catch AppleLoginError.verificationRequired {
@@ -1771,7 +2471,17 @@ final class ToolStore: ObservableObject {
     }
 
     func refreshDownload(_ job: DownloadJob, switchToDownloadsTab: Bool = true) async throws {
-        guard job.status == .failed, job.asset != nil else { throw ToolError.message(AppText.text("此任务无法重试")) }
+        guard job.status == .failed else { throw ToolError.message(AppText.text("此任务无法重试")) }
+        if job.asset == nil, job.rawFormat == "pkg", UInt64(job.app.id) != nil {
+            guard apple.active != nil else {
+                throw ToolError.message(AppText.text("请先在「账号」中登录 Apple 账号"))
+            }
+            let offer = try await apple.macPackageOffer(job.app, useCache: settings.useSignerCache)
+            try downloads.refreshFailedMacPackage(job.id, offer: offer)
+            if switchToDownloadsTab { selectTab(.downloads) }
+            return
+        }
+        guard job.asset != nil else { throw ToolError.message(AppText.text("此任务无法重试")) }
         guard apple.activeID == job.account else { throw ToolError.message(AppText.text("请先切换至原下载账号：\(job.account ?? "")")) }
         let platform: AppPlatform
         switch job.asset?.platform.lowercased() {
@@ -1785,78 +2495,232 @@ final class ToolStore: ObservableObject {
             asset.app.storeMarketingVersion = job.resolvedMarketingVersion
         }
         try downloads.refreshFailed(job.id, asset: asset)
-        if switchToDownloadsTab { tab = 1 }
+        if switchToDownloadsTab { selectTab(.downloads) }
     }
 
-    func refreshOwned() async {
+    func cancelOwnedRefresh() {
+        ownedRefreshTask?.cancel()
+        ownedRefreshTask = nil
+        ownedRefreshToken = UUID()
+        ownedLoading = false
+        ownedHistoryProgress = nil
+    }
+
+    func refreshOwned(fullHistory: Bool = false) async {
         await cacheLoadTask?.value
         guard accountRemoving == nil else { return }
-        guard !ownedLoading, let id = apple.activeID else {
-            if apple.activeID == nil { errorMessage = AppText.text("请先在账号页登录") }
+        guard let id = apple.activeID else {
+            errorMessage = AppText.text("请先在账号页登录")
             return
         }
+        if ownedLoading {
+            if !fullHistory { return }
+            ownedRefreshTask?.cancel()
+            ownedRefreshTask = nil
+        }
+        let token = UUID()
+        ownedRefreshToken = token
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performRefreshOwned(accountID: id, fullHistory: fullHistory, token: token)
+        }
+        ownedRefreshTask = task
+        await task.value
+    }
+
+    private func performRefreshOwned(accountID id: String, fullHistory: Bool, token: UUID) async {
         // An earlier error stays until this sync settles, instead of
         // disappearing and coming back.
         ownedLoading = true
         defer {
-            ownedLoading = false
-            // The account changed mid-sync: sync the new one now.
-            if apple.activeID != id, apple.activeID != nil { Task { await self.refreshOwned() } }
+            if ownedRefreshToken == token {
+                ownedLoading = false
+                ownedHistoryProgress = nil
+                ownedRefreshTask = nil
+            }
+        }
+        let previousOwned = ownedByAccount[id] ?? owned
+        var dmapApps: [OwnedApp] = []
+        var dmapError: Error?
+
+        func mergeWithLatestIcons(_ items: [OwnedApp]) -> [OwnedApp] {
+            var merged = items
+            var iconMap: [String: URL] = [:]
+            for app in previousOwned where app.iconURL != nil { iconMap[app.id] = app.iconURL }
+            // Preserve icons concurrently fetched by `loadOwnedArtwork()` while Commerce backfill ran.
+            for app in (ownedByAccount[id] ?? []) where app.iconURL != nil { iconMap[app.id] = app.iconURL }
+            if apple.activeID == id {
+                for app in owned where app.iconURL != nil { iconMap[app.id] = app.iconURL }
+            }
+            for index in merged.indices where merged[index].iconURL == nil {
+                merged[index].iconURL = iconMap[merged[index].id]
+            }
+            return merged
+        }
+
+        do {
+            dmapApps = try await apple.ownedApps(useCache: settings.useSignerCache)
+            try Task.checkCancellation()
+            guard ownedRefreshToken == token, apple.activeID == id, accountRemoving == nil,
+                  apple.accounts.contains(where: { $0.id == id }) else { return }
+            ownedError = nil
+            let mergedInitial = mergeWithLatestIcons(CommercePurchaseHistory.merge(
+                dmap: dmapApps,
+                commerce: [],
+                cached: previousOwned
+            ))
+            owned = mergedInitial
+            if ownedStorageError == nil {
+                var snapshot = ownedByAccount; snapshot[id] = mergedInitial
+                try await saveCache(snapshot, filename: LocalResources.ownedFilename)
+                guard ownedRefreshToken == token, accountRemoving == nil,
+                      apple.accounts.contains(where: { $0.id == id }) else { return }
+                ownedByAccount[id] = mergedInitial
+                updateLocalResults()
+                ownedRevision = UUID()
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            dmapError = error
+        }
+
+        // Backfill or incrementally update Apple's full Commerce Purchase History
+        // (`/commerce/account/purchases`), which includes delisted, hidden, and sanctioned
+        // apps omitted from `MZPurchaseDaap`.
+        let currentYear = Calendar(identifier: .gregorian).component(.year, from: Date())
+        let priorState = ownedHistoryState[id]
+        let sinceYear: Int
+        if fullHistory || priorState?.completedFullSync != true {
+            sinceYear = 2008
+        } else {
+            sinceYear = max(2008, min(currentYear, priorState?.lastSyncedYear ?? currentYear))
+        }
+        let totalYears = max(1, currentYear - sinceYear + 1)
+        if totalYears > 1 {
+            ownedHistoryProgress = (0, totalYears)
         }
         do {
-            let apps = try await apple.ownedApps(useCache: settings.useSignerCache)
-            guard apple.activeID == id, accountRemoving == nil else { return }
-            ownedError = nil
-            let cached = Dictionary(owned.map { ($0.id, $0.iconURL) }, uniquingKeysWith: { first, _ in first })
-            owned = apps.map { app in
-                var item = app
-                if item.iconURL == nil { item.iconURL = cached[item.id] ?? nil }
-                return item
+            // Never trigger silent password-only `refresh(account)` during background
+            // account switches (`fullHistory == false`): Apple's `login(code: "")` pushes
+            // repeated 2FA prompts to trusted devices whenever a web cookie expires.
+            let commerceResult = try await apple.commercePurchaseHistory(
+                sinceYear: sinceYear,
+                throughYear: currentYear,
+                useCache: settings.useSignerCache,
+                allowSessionRefresh: fullHistory
+            ) { [weak self] done, total in
+                await MainActor.run {
+                    guard let self, self.ownedRefreshToken == token, self.apple.activeID == id else { return }
+                    if total > 1 { self.ownedHistoryProgress = (done, total) }
+                }
             }
+            try Task.checkCancellation()
+            guard ownedRefreshToken == token, apple.activeID == id, accountRemoving == nil,
+                  apple.accounts.contains(where: { $0.id == id }) else { return }
+            ownedError = nil
+            // Keep prior cached bundleID/version when DMAP failed even on fullHistory so metadata isn't stripped.
+            let cachedFallback = (fullHistory && !dmapApps.isEmpty) ? [] : previousOwned
+            let merged = mergeWithLatestIcons(CommercePurchaseHistory.merge(
+                dmap: dmapApps,
+                commerce: commerceResult.apps,
+                cached: cachedFallback
+            ))
+            owned = merged
             guard ownedStorageError == nil else { ownedError = ownedStorageError; return }
-            var next = ownedByAccount; next[id] = owned
-            try await saveCache(next, filename: LocalResources.ownedFilename)
-            guard accountRemoving == nil else { return }
-            ownedByAccount = next
+            var snapshot = ownedByAccount; snapshot[id] = merged
+            try await saveCache(snapshot, filename: LocalResources.ownedFilename)
+            guard ownedRefreshToken == token, accountRemoving == nil,
+                  apple.accounts.contains(where: { $0.id == id }) else { return }
+            ownedByAccount[id] = merged
+            let completedAll = commerceResult.complete && (fullHistory || priorState?.completedFullSync == true || sinceYear == 2008)
+            var nextState = ownedHistoryState
+            nextState[id] = OwnedHistorySyncState(completedFullSync: completedAll, lastSyncedYear: currentYear)
+            ownedHistoryState = nextState
+            try? await saveCache(nextState, filename: LocalResources.ownedHistoryStateFilename)
             updateLocalResults()
             ownedRevision = UUID()
-        } catch is CancellationError { }
-        catch { if apple.activeID == id { ownedError = error.localizedDescription } }
+        } catch is CancellationError {
+            return
+        } catch AppleLoginError.verificationRequired {
+            guard ownedRefreshToken == token, apple.activeID == id else { return }
+            if fullHistory {
+                requestVerification { [weak self] in
+                    Task { await self?.refreshOwned(fullHistory: true) }
+                }
+            } else if let dmapError {
+                ownedError = dmapError.localizedDescription
+            }
+        } catch {
+            guard ownedRefreshToken == token, apple.activeID == id else { return }
+            if let dmapError {
+                ownedError = dmapError.localizedDescription
+            } else if fullHistory {
+                ownedError = error.localizedDescription
+            }
+        }
     }
     func loadOwnedArtwork() async {
         #if DEBUG
         if visualPreview { return }
         #endif
         guard let account = apple.activeID, ownedStorageError == nil, accountRemoving == nil else { return }
-        let context = settings.store
-        var artworkContext = context
-        // Purchased iPhone/iPad apps are independent of the search platform picker.
-        artworkContext.platform = .iOS
         let accountCountry = StoreService.country(forStorefront: apple.active?.storeFront ?? "")
+        let effectiveCountry = accountCountry ?? settings.store.country
+        // Purchased iPhone/iPad apps belong to the signed-in account's storefront and are
+        // independent of the search tab's platform or debounced country sync.
+        let artworkContext = StoreContext(country: effectiveCountry, platform: .iOS)
         let revision = ownedRevision
-        // Each App ID is looked up once per launch: delisted apps never resolve,
+        // Each App ID is looked up once per storefront per launch: delisted apps never resolve,
         // and repeating them on every visit would exceed the lookup rate limit.
-        let ids = owned.filter { $0.iconURL == nil && !ownedArtworkAttempted.contains($0.id) }.map(\.id)
-        for offset in stride(from: 0, to: ids.count, by: 20) {
+        let attemptKey: (String) -> String = { "\(effectiveCountry)|\($0)" }
+        let ids = owned.filter { $0.iconURL == nil && !ownedArtworkAttempted.contains(attemptKey($0.id)) }.map(\.id)
+        var consecutiveFailures = 0
+        var unsavedBatches = 0
+        func flushArtworkCacheIfNeeded() async {
+            guard unsavedBatches > 0, apple.activeID == account, ownedRevision == revision, accountRemoving == nil else { return }
+            unsavedBatches = 0
+            try? await saveCache(ownedByAccount, filename: LocalResources.ownedFilename)
+        }
+        for offset in stride(from: 0, to: ids.count, by: 50) {
             do {
                 try Task.checkCancellation()
-                let batch = Array(ids[offset..<min(offset + 20, ids.count)])
+                let batch = Array(ids[offset..<min(offset + 50, ids.count)])
                 let urls = try await StoreService.artwork(batch, store: artworkContext, accountCountry: accountCountry)
                 try Task.checkCancellation()
-                guard apple.activeID == account, settings.store == context, ownedRevision == revision, accountRemoving == nil else { return }
-                ownedArtworkAttempted.formUnion(batch)
+                guard apple.activeID == account, ownedRevision == revision, accountRemoving == nil else { return }
+                consecutiveFailures = 0
+                ownedArtworkAttempted.formUnion(batch.map(attemptKey))
                 if !urls.isEmpty {
                     // Apply the batch in one update so the list re-renders once.
                     var updated = owned
                     for index in updated.indices { if let url = urls[updated[index].id] { updated[index].iconURL = url } }
                     owned = updated
                     ownedByAccount[account] = owned
-                    try await saveCache(ownedByAccount, filename: LocalResources.ownedFilename)
+                    unsavedBatches += 1
+                    if unsavedBatches >= 4 {
+                        try await saveCache(ownedByAccount, filename: LocalResources.ownedFilename)
+                        unsavedBatches = 0
+                    }
                 }
                 // Keep the public lookup service below its documented request budget.
-                if offset + 20 < ids.count { try await Task.sleep(nanoseconds: 3_100_000_000) }
-            } catch { return } // Artwork is optional; purchase records remain usable offline.
+                if offset + 50 < ids.count { try await Task.sleep(nanoseconds: 2_500_000_000) }
+            } catch is CancellationError {
+                await flushArtworkCacheIfNeeded()
+                return
+            } catch {
+                consecutiveFailures += 1
+                if consecutiveFailures >= 2 {
+                    await flushArtworkCacheIfNeeded()
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch {
+                    await flushArtworkCacheIfNeeded()
+                    return
+                }
+            }
         }
+        await flushArtworkCacheIfNeeded()
     }
 
     func deleteAccount(_ id: String) async throws {
@@ -1865,6 +2729,11 @@ final class ToolStore: ObservableObject {
         guard ownedStorageError == nil else { throw ToolError.message(ownedStorageError!) }
         accountRemoving = id
         defer { accountRemoving = nil }
+        if apple.activeID == id {
+            ownedRefreshTask?.cancel()
+            ownedRefreshTask = nil
+        }
+        let removingDsid = apple.accounts.first(where: { $0.id == id })?.dsid ?? ""
         var next = ownedByAccount; next.removeValue(forKey: id)
         try await saveCache(next, filename: LocalResources.ownedFilename)
         do { try apple.remove(id) }
@@ -1872,76 +2741,318 @@ final class ToolStore: ObservableObject {
             try await saveCache(ownedByAccount, filename: LocalResources.ownedFilename)
             throw error
         }
-        ownedByAccount = next
+        ownedByAccount.removeValue(forKey: id)
+        if ownedHistoryState.removeValue(forKey: id) != nil {
+            try? await saveCache(ownedHistoryState, filename: LocalResources.ownedHistoryStateFilename)
+        }
+        #if canImport(TestFlightKit)
+        TFSessionStore.delete(dsid: removingDsid, email: id)
+        TFSessionStore.prune(keepingAccounts: apple.accounts)
+        #endif
+    }
+
+    func receiveExternalURL(_ url: URL) {
+        if AppLock.shared.locked && AppLock.method != .unavailable {
+            pendingExternalURL = url
+            return
+        }
+        handleURL(url)
+    }
+
+    func flushPendingExternalURL() {
+        guard !AppLock.shared.locked || AppLock.method == .unavailable,
+              let url = pendingExternalURL else { return }
+        pendingExternalURL = nil
+        handleURL(url)
+    }
+
+    func confirmExternalDownload(_ prompt: ExternalDownloadPrompt) {
+        externalDownloadPrompt = nil
+        do {
+            try downloads.enqueueURL(prompt.url)
+            selectTab(.downloads)
+            infoMessage = AppText.text("已开始下载")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func handleURL(_ url: URL) {
         if url.isFileURL {
-            tab = 1
+            selectTab(.downloads)
             Task { do { try await downloads.importFile(url) } catch { errorMessage = error.localizedDescription } }
         } else if url.scheme == "ipadn" {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let items = components?.queryItems ?? []
-            if url.host == "open", let value = items.first(where: { $0.name == "tab" })?.value, let target = Int(value), (0...3).contains(target) {
-                // Widget shortcuts: a tab, optionally checking downloaded apps for updates.
-                tab = target
+            if url.host == "open", let value = items.first(where: { $0.name == "tab" })?.value {
+                // Widget shortcuts: support semantic TabIDs and legacy 0..3 indices.
+                let legacyOrder: [TabID] = [.search, .downloads, .purchased, .accounts]
+                if let id = TabID(rawValue: value), tabOrder.contains(id) {
+                    selectTab(id)
+                } else if let target = Int(value), legacyOrder.indices.contains(target) {
+                    selectTab(legacyOrder[target])
+                }
                 if items.contains(where: { $0.name == "check" && $0.value == "updates" }) {
                     Task { await checkForUpdates(force: true) }
                 }
-            } else if let id = items.first(where: { $0.name == "id" })?.value { tab = 0; search(id) }
-            else if let address = items.first(where: { $0.name == "url" })?.value,
-                    let download = URL(string: address) {
-                do { try downloads.enqueueURL(download); tab = 1 } catch { errorMessage = error.localizedDescription }
+            } else if let id = items.first(where: { $0.name == "id" })?.value { selectTab(.search); search(id) }
+            else if let address = items.first(where: { $0.name == "url" })?.value {
+                let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let download = URL(string: trimmed),
+                      download.scheme == "https",
+                      let host = download.host, !host.isEmpty,
+                      !DownloadManager.isLoopbackHost(host),
+                      download.user == nil, download.password == nil else {
+                    errorMessage = AppText.text("请输入有效的下载链接")
+                    return
+                }
+                externalDownloadPrompt = ExternalDownloadPrompt(url: download)
             }
-        } else if url.host == "apps.apple.com" { tab = 0; search(url.absoluteString) }
+        } else if url.host == "apps.apple.com" { selectTab(.search); search(url.absoluteString) }
     }
 
     /// Writes settings, followed apps with their price records, kept
-    /// versions and recent searches to a file for the share sheet.
-    func exportBackup() throws -> URL {
-        let backup = AppBackup(settings: settings, favorites: favorites, watch: watch,
-                               keptVersions: keptVersions, searchHistory: searchHistory)
+    /// versions, recent searches, full Apple account sessions (including cookies/tokens/passwords),
+    /// device GUID, and StoreProof records to a file (optionally password-encrypted with AES-256-GCM).
+    func exportBackup(password: String? = nil) throws -> URL {
+        let flushedAccounts = apple.flushedAccountsForBackup()
+        let sessions = AccountBackupService.sessions(from: flushedAccounts)
+        let proofs = StoreProofStore.load().filter { !$0.value.identifier.isEmpty }
+        let backup = AppBackup(
+            settings: settings,
+            favorites: favorites,
+            watch: watch,
+            keptVersions: keptVersions,
+            searchHistory: searchHistory,
+            accountSessions: sessions.isEmpty ? nil : sessions,
+            preferredActiveAccountID: sessions.isEmpty ? nil : apple.activeID,
+            deviceGUID: apple.guid,
+            storeProofRecords: proofs.isEmpty ? nil : proofs
+        )
+        let plainData = try backup.encoded()
+        let outputData: Data
+        if let password, !password.isEmpty {
+            outputData = try BackupCrypto.encrypt(plainData, password: password)
+        } else {
+            outputData = plainData
+        }
         let day = Date().formatted(.iso8601.year().month().day())
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("iPadn-Backup-\(day).json")
-        try backup.encoded().write(to: url, options: .atomic)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("iPadn-Backup-\(day)-\(UUID().uuidString.prefix(8)).json")
+        try outputData.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         return url
     }
-    /// Replaces the settings and merges followed apps, price records, kept
-    /// versions and recent searches; the backup wins where both have an entry.
-    func importBackup(_ data: Data) async throws {
+
+    func previewBackup(data: Data) throws -> BackupInspectResult {
+        guard data.count <= AccountProfileBackup.maxImportBytes else {
+            throw AccountBackupError.fileTooLarge
+        }
+        if EncryptedBackupEnvelope.isEncryptedEnvelope(data) {
+            return .needsPassword(data)
+        }
+        return .ready(try inspectPlainBackup(data: data, wasEncrypted: false))
+    }
+
+    func decryptAndPreviewBackup(data: Data, password: String) throws -> UnifiedBackupPreview {
+        let decrypted = try BackupCrypto.decrypt(data, password: password)
+        return try inspectPlainBackup(data: decrypted, wasEncrypted: true)
+    }
+
+    private func inspectPlainBackup(data: Data, wasEncrypted: Bool) throws -> UnifiedBackupPreview {
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (object["schema"] as? String) == AccountProfileBackup.schemaIdentifier {
+            let legacyAccounts = try AccountBackupService.preview(data: data, existing: apple.accounts)
+            let entries = legacyAccounts.backup.accounts.map(AccountSessionEntry.init(from:))
+            let split = AccountBackupService.partition(entries, existing: apple.accounts)
+            return UnifiedBackupPreview(
+                data: data,
+                source: .legacyAccountsOnly,
+                created: legacyAccounts.backup.created,
+                favoritesCount: 0,
+                accountEntries: entries,
+                newAccountEntries: split.new,
+                existingAccountEntries: split.existing,
+                deviceGUID: nil,
+                hasStoreProofs: false,
+                wasEncrypted: wasEncrypted
+            )
+        }
         let backup = try AppBackup.decode(data)
-        let next = AppBackup.merged(backup.favorites, with: favorites)
+        let entries = backup.effectiveAccountEntries
+        let split = AccountBackupService.partition(entries, existing: apple.accounts)
+        return UnifiedBackupPreview(
+            data: data,
+            source: .unified,
+            created: backup.created,
+            favoritesCount: backup.favorites.count,
+            accountEntries: entries,
+            newAccountEntries: split.new,
+            existingAccountEntries: split.existing,
+            deviceGUID: backup.deviceGUID,
+            hasStoreProofs: !(backup.storeProofRecords?.isEmpty ?? true),
+            wasEncrypted: wasEncrypted
+        )
+    }
+
+    /// Replaces settings, merges followed apps/watches/kept versions/searches, and
+    /// restores Apple accounts (with cookies/tokens/passwords when present), device GUID, and StoreProofs.
+    func importBackup(
+        _ data: Data,
+        accountPolicy: AccountBackupConflictPolicy = .skipExisting,
+        restoreDeviceIdentity: Bool = true
+    ) async throws {
+        await cacheLoadTask?.value
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (object["schema"] as? String) == AccountProfileBackup.schemaIdentifier {
+            let legacy = try AccountProfileBackup.decode(data)
+            let outcome = try apple.importAccountBackup(
+                entries: legacy.accounts.map(AccountSessionEntry.init(from:)),
+                preferredActiveID: legacy.preferredActiveID,
+                policy: accountPolicy,
+                restoreDeviceIdentity: false
+            )
+            infoMessage = Self.accountImportMessage(outcome, includedSettings: false)
+            return
+        }
+        let backup = try AppBackup.decode(data)
+        if let storageError = favoritesStorageError {
+            throw ToolError.message(storageError)
+        }
         let previous = favoriteTask
         await previous?.value
+        let next = AppBackup.merged(backup.favorites, with: favorites)
+        // Persist favorites on disk before mutating Keychain accounts so disk errors cannot leave half-imported state.
         try await saveCache(next, filename: "favorites.json")
+
+        let entries = backup.effectiveAccountEntries
+        let hasDeviceIdentity = restoreDeviceIdentity && (backup.deviceGUID != nil || !(backup.storeProofRecords?.isEmpty ?? true))
+        var accountOutcome: AppleService.AccountBackupImportOutcome?
+        isImportingBackup = true
+        defer { isImportingBackup = false }
+        if !entries.isEmpty || hasDeviceIdentity {
+            accountOutcome = try apple.importAccountBackup(
+                entries: entries,
+                preferredActiveID: backup.preferredActiveAccountID,
+                deviceGUID: backup.deviceGUID,
+                storeProofRecords: backup.storeProofRecords,
+                policy: accountPolicy,
+                restoreDeviceIdentity: restoreDeviceIdentity
+            )
+        }
         favorites = next
         let followed = Set(next.map(\.id))
         watch = watch.merging(backup.watch) { _, imported in imported }.filter { followed.contains($0.value.id) }
         persistWatch()
         keptVersions = keptVersions.merging(backup.keptVersions) { _, imported in imported }
         LocalResources.defaults.set(keptVersions, forKey: "storage_keptVersions")
-        let terms = Set(backup.searchHistory.map(\.term))
-        searchHistory = Array((backup.searchHistory + searchHistory.filter { !terms.contains($0.term) }).prefix(50))
+        var seenTerms = Set<String>()
+        let mergedHistory = (backup.searchHistory + searchHistory).filter { entry in
+            let trimmed = entry.term.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && seenTerms.insert(trimmed).inserted
+        }
+        searchHistory = Array(mergedHistory.prefix(50))
         persistHistory()
-        settings = backup.settings
+        var restoredSettings = backup.settings
+        if AppLock.method == .unavailable {
+            restoredSettings.appLock = false
+        } else if settings.appLock {
+            // Never allow an imported backup to silently disable an active App Lock.
+            restoredSettings.appLock = true
+        }
+        let importedPlistServer = restoredSettings.plistServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !importedPlistServer.isEmpty {
+            if let parsed = URL(string: importedPlistServer),
+               parsed.scheme?.lowercased() == "https",
+               let host = parsed.host, !host.isEmpty,
+               !DownloadManager.isLoopbackHost(host),
+               parsed.user == nil, parsed.password == nil {
+                restoredSettings.plistServer = importedPlistServer
+            } else {
+                restoredSettings.plistServer = settings.plistServer
+            }
+        }
+        restoredSettings.versionSources = restoredSettings.versionSources.filter { source in
+            guard let url = source.url(for: "1"),
+                  url.scheme?.lowercased() == "https",
+                  let host = url.host, !host.isEmpty,
+                  !DownloadManager.isLoopbackHost(host),
+                  url.user == nil, url.password == nil else {
+                return false
+            }
+            return true
+        }
+        settings = restoredSettings
         updateLocalResults()
-        infoMessage = AppText.text("已导入备份")
-        Task { await checkWatched(force: true) }
+        if let accountOutcome {
+            infoMessage = Self.accountImportMessage(accountOutcome, includedSettings: true)
+        } else {
+            infoMessage = AppText.text("已导入备份")
+        }
+        Task {
+            await checkWatched(force: true)
+            if apple.activeID != nil {
+                await refreshOwned()
+            }
+        }
+    }
+
+    private static func accountImportMessage(
+        _ outcome: AppleService.AccountBackupImportOutcome,
+        includedSettings: Bool
+    ) -> String {
+        let added = outcome.merge.addedIDs.count
+        let updated = outcome.merge.updatedIDs.count
+        if includedSettings {
+            if outcome.addedNeedsReauthCount > 0 {
+                return AppText.text("已导入备份并新增 \(outcome.addedNeedsReauthCount) 个账号配置，请在「账号」页重新登录")
+            }
+            if added > 0 && updated > 0 {
+                return AppText.text("已导入完整备份（新增 \(added) 个、更新 \(updated) 个账号会话）")
+            }
+            if added > 0 && outcome.restoredSessionCount > 0 {
+                return AppText.text("已导入完整备份（恢复 \(added) 个账号会话与 Cookie）")
+            }
+            if updated > 0 {
+                return AppText.text("已导入完整备份并更新 \(updated) 个账号")
+            }
+            if outcome.restoredDeviceIdentity {
+                return AppText.text("已导入完整备份并恢复设备凭证")
+            }
+            return AppText.text("已导入备份")
+        }
+        if added > 0 && updated > 0 {
+            return AppText.text("已新增 \(added) 个账号、更新 \(updated) 个账号资料，请在「账号」页重新登录")
+        }
+        if added > 0 {
+            return AppText.text("已导入 \(added) 个账号配置，请在「账号」页重新登录")
+        }
+        if updated > 0 {
+            return AppText.text("已更新 \(updated) 个已有账号的资料")
+        }
+        return AppText.text("所选文件中的账号均已存在，未作更改")
     }
 
     func exportDiagnostics() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("iPadn-Diagnostics.txt")
-        try diagnosticsText().write(to: url, atomically: true, encoding: .utf8)
+        let data = Data(diagnosticsText().utf8)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         return url
     }
     /// Copies the diagnostics, for when the share sheet can't open
     /// (inside LiveContainer, for example).
     func copyDiagnostics() {
-        UIPasteboard.general.string = diagnosticsText()
+        UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: diagnosticsText()]], options: [.localOnly: true])
         infoMessage = AppText.text("已复制到剪贴板")
     }
     func diagnosticsText() -> String {
-        [
+        let secrets = apple.accounts.flatMap { [$0.id, $0.dsid, $0.password, $0.passwordToken] }.filter { $0.count >= 4 }
+        func cleanLines(_ raw: String) -> String {
+            raw.components(separatedBy: .newlines)
+                .map { DiagnosticRedactor.sanitize($0, secrets: secrets) }
+                .joined(separator: "\n")
+        }
+        let installLog = InstallLog.shared.text.isEmpty ? "(empty)" : cleanLines(InstallLog.shared.text)
+        return [
             "iPadn " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""), "Platform: \(settings.store.platform.title)", "Region: \(settings.store.country)",
             "Jobs: \(downloads.jobs.count)", "Concurrent limit: \(settings.maxConcurrentDownloads)",
             "Version sources: \(settings.versionSources.filter(\.enabled).count)",
@@ -1951,10 +3062,10 @@ final class ToolStore: ObservableObject {
             "Runs inside LiveContainer: " + (InstallLog.insideLiveContainer ? "yes" : "no"),
             "Proxy or VPN on: " + (LocalHostRecord.proxyOrVPNActive ? "yes" : "no"),
             "iOS " + UIDevice.current.systemVersion,
-            "Last login (metadata only):", apple.loginDiagnostic,
-            "Last update check (metadata only):", appUpdateDiagnostic,
-            "Recent request failures (metadata only):", RequestFailureLog.text,
-            "Installation server log:", InstallLog.shared.text.isEmpty ? "(empty)" : InstallLog.shared.text,
+            "Last login (metadata only):", cleanLines(apple.loginDiagnostic),
+            "Last update check (metadata only):", cleanLines(appUpdateDiagnostic),
+            "Recent request failures (metadata only):", cleanLines(RequestFailureLog.text),
+            "Installation server log:", installLog,
             "Contains no credentials, cookies, Apple account names or download URLs."
         ].joined(separator: "\n")
     }
