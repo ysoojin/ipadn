@@ -320,6 +320,11 @@ private struct RevealGestureAttachment: UIViewRepresentable {
         }
         private func cancelRowPresses() {
             guard let host else { return }
+            if let cell = host as? UICollectionViewCell {
+                cell.isHighlighted = false
+            } else if let cell = host as? UITableViewCell {
+                cell.setHighlighted(false, animated: false)
+            }
             var views = [host]
             while let view = views.popLast() {
                 views.append(contentsOf: view.subviews)
@@ -349,9 +354,6 @@ private struct RevealGestureAttachment: UIViewRepresentable {
                 target.addGestureRecognizer(recognizer)
                 target.addGestureRecognizer(closeTap)
                 scroll?.panGestureRecognizer.require(toFail: recognizer)
-                #if DEBUG
-                print("Reveal host: \(type(of: target)); bounds: \(anchor.bounds)")
-                #endif
             }
             observeScrollPan(scroll?.panGestureRecognizer)
             updateEnabledState()
@@ -736,6 +738,18 @@ struct RevealRowButtonStyle: ButtonStyle {
     }
 }
 
+private struct RevealPreviewShape: Shape {
+    let top: CGFloat
+    let bottom: CGFloat
+    let verticalInset: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let clampedInset = min(max(0, verticalInset), max(0, rect.height / 2))
+        return CompatibleCardShape(top: top, bottom: bottom)
+            .path(in: rect.insetBy(dx: 0, dy: clampedInset))
+    }
+}
+
 private struct RevealDeleteModifier: ViewModifier {
     let id: String
     let enabled: Bool
@@ -855,9 +869,16 @@ private struct RevealDeleteModifier: ViewModifier {
                         .opacity(1 - driver.rounding)
                 }
             }
-            .contentShape(Rectangle())
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-            .onGeometryChange(for: CGFloat?.self) { geometry in
+            .compatibleInteractionShape(Rectangle())
+            .contentShape(.contextMenuPreview, RevealPreviewShape(
+                top: grouping == .middle ? 14 * driver.rounding : 24,
+                bottom: grouping == .standalone ? 24 : 14 * driver.rounding,
+                verticalInset: grouping == .standalone ? verticalPadding : 0
+            ))
+            .compatibleOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { nextWidth in
+                if abs(width - nextWidth) > 0.5 { width = nextWidth }
+            }
+            .compatibleOnGeometryChange(for: CGFloat?.self) { geometry in
                 isRevealing ? geometry.frame(in: .global).minY : nil
             } action: { y in
                 if let y, let previous = lastVisibleY, abs(y - previous) > 1 { RevealCoordinator.shared.clear(id, immediately: false) }
@@ -952,7 +973,7 @@ private struct RevealDeleteModifier: ViewModifier {
 }
 
 extension View {
-    func dismissRevealsWhenTabChanges(_ tab: Int) -> some View {
+    func dismissRevealsWhenTabChanges<T: Equatable>(_ tab: T) -> some View {
         compatibleOnChange(of: tab) { _ in RevealCoordinator.shared.clear(immediately: false) }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
                 RevealCoordinator.shared.clear(immediately: true)

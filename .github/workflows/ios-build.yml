@@ -7,12 +7,7 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      publish_release:
-        description: Publish a GitHub Release after the device build and IPA verification pass
-        required: true
-        default: false
-        type: boolean
+
 permissions:
   contents: read
 
@@ -80,6 +75,7 @@ jobs:
           shasum -a 256 build/iPadn-unsigned.ipa > build/iPadn-unsigned.ipa.sha256
           # The lite variant (no app extension), checked on every build.
           python3 scripts/make_lite_ipa.py build/iPadn-unsigned.ipa build/iPadn-lite-unsigned.ipa
+          IPADN_REQUIRE_MACPKG=1 IPADN_REQUIRE_NATIVE=1 python3 scripts/verify_ipa.py --lite build/iPadn-lite-unsigned.ipa
           python3 - <<'PY'
           import json, os, subprocess, plistlib, zipfile
           from pathlib import Path
@@ -109,6 +105,7 @@ jobs:
             iPadn-iOS/build/iPadn-lite-unsigned.ipa
             iPadn-iOS/build/build-info.json
             iPadn-iOS/build/ipa-verification.json
+            iPadn-iOS/build/ipa-lite-verification.json
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
@@ -121,6 +118,7 @@ jobs:
           path: |
             iPadn-iOS/build/*.log
             iPadn-iOS/build/ipa-verification.json
+            iPadn-iOS/build/ipa-lite-verification.json
             iPadn-iOS/build/verification.json
           if-no-files-found: warn
           retention-days: 14
@@ -144,7 +142,7 @@ jobs:
       group: ipadn-release-publish
       cancel-in-progress: false
     needs: build
-    if: (github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -167,12 +165,14 @@ jobs:
           info = json.loads((root / 'build-info.json').read_text())
           verification = json.loads((root / 'ipa-verification.json').read_text())
           assert info['commit'] == os.environ['EXPECTED_COMMIT'], 'Source commit mismatch'
-          assert not info['signed'] and verification['passed'], 'Invalid unsigned IPA'
+          lite_verification = json.loads((root / 'ipa-lite-verification.json').read_text())
+          assert not info['signed'] and verification['passed'] and lite_verification['passed'], 'Invalid unsigned IPA'
           version = info['version']
           assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version), 'Invalid release version'
           if os.environ['RELEASE_REF'].startswith('refs/tags/'):
               assert os.environ['RELEASE_REF'] == 'refs/tags/v' + version, 'Release tag/version mismatch'
           assert verification['version'] == version and verification['build'] == info['build']
+          assert lite_verification['version'] == version and lite_verification['build'] == info['build']
           ipa = root / 'iPadn-unsigned.ipa'
           digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
           assert digest == (root / 'iPadn-unsigned.ipa.sha256').read_text().split()[0], 'IPA checksum mismatch'
